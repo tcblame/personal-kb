@@ -151,13 +151,15 @@ class DomainTests(unittest.TestCase):
             ([], {"entry-observed", "entry-neighbor"}),
             (["--branch", "review"], {"entry-observed"}),
             (["--as-of", "2024-05-31"], set()),
-            (["--as-of", "2024-06-02"], {"entry-observed"}),
+            (["--as-of", "2024-06-02"], {"entry-observed", "entry-withdrawn"}),
+            (["--as-of", "2024-08-02"], {"entry-observed"}),
         ]:
             with self.subTest(flags=flags):
                 ids = {hit["entry_id"] for hit in self.query(uri, *flags)["items"]}
                 self.assertEqual(ids, expected)
         for output in ([], ["--brief"]):
-            dated, = self.query(uri, "--as-of", "2024-06-02", *output)["items"]
+            dated = next(hit for hit in self.query(uri, "--as-of", "2024-06-02", *output)["items"]
+                         if hit["entry_id"] == "entry-observed")
             self.assertEqual(dated["title"], "observed")
             self.assertNotIn("later-release-note.md", json.dumps(dated))
             self.assertNotIn("Already published", json.dumps(dated))
@@ -179,14 +181,15 @@ class DomainTests(unittest.TestCase):
         # Retain an actual byte stream and prove that an append can resolve it.
         source = self.base / "inventory.txt"
         source.write_text("old then new", encoding="utf-8")
-        code, out, err = self.call("retain", "--path", str(source), "--project-key", "test",
-                                   "--case-id", "inventory-261018", "--category", "logs", "--reason", "fixture")
+        with patch("kb_retain_file.now_iso", return_value="2026-09-29T00:00:00+08:00"):
+            code, out, err = self.call("retain", "--path", str(source), "--project-key", "test",
+                                       "--case-id", "inventory-261018", "--category", "logs", "--reason", "fixture")
         self.assertEqual(code, 0, err)
         asset = json.loads(out)
         ref = {"type": "retained", "value": asset["asset_id"], "path": "logs/inventory.txt"}
         def event(day, field, value, state="confirmed"):
             return dict(date=day, field=field, value=value, state=state, basis="observed", evidence_refs=[ref])
-        old = event("2026-10", "name", "Old unit")
+        old = {**event("2026-10", "name", "Old unit"), "known_at": "2026-10-01"}
         new = event("2026-11-06", "name", "New unit")
         version = event("2026-11-15", "service:api", "v2")
         file = self.base / "observations.json"
@@ -285,12 +288,15 @@ class DomainTests(unittest.TestCase):
                 item = result["items"][0]
                 self.assertEqual(item["title"], "T022")
                 self.assertEqual(item["applicability_state"], "locate_only")
-                self.assertEqual(item["locator_evidence"], {"owner": "fresh", "project": "needs_recheck"})
-                self.assertEqual(item["record_rev"], ticket["record_rev"])
-                self.assertEqual(item["source_paths"][0], self.project["source_paths"][0])
                 self.assertFalse(item.get("summary") or item.get("evidence_refs") or item.get("decision_history"))
                 if "--as-of" in flags:
                     self.assertTrue(item["as_of"].startswith("2026-11-19"))
+                    self.assertEqual(item["summary_state"], "unknown")
+                    self.assertFalse(item.get("source_paths") or item.get("locator_evidence") or item.get("record_rev"))
+                else:
+                    self.assertEqual(item["locator_evidence"], {"owner": "fresh", "project": "needs_recheck"})
+                    self.assertEqual(item["record_rev"], ticket["record_rev"])
+                    self.assertEqual(item["source_paths"][0], self.project["source_paths"][0])
                 if "--project-view" in flags:
                     self.assertEqual(result["project_view"]["needs_review_ids"], [ticket["id"]])
         for query in ("T0220", "AT022", "T022-A", "T022.1", "T022 与 T021"):
@@ -326,9 +332,12 @@ class DomainTests(unittest.TestCase):
         self.save(item)
         Path(self.project["source_paths"][0]).write_text("project authority changed")
         self.assertEqual(self.query(name)["items"][0]["applicability_state"], "locate_only")
-        for q, args in [(name[:4], []), (name, ["--branch", "sibling"]), (name, ["--as-of", "2026-01-02"])]:
+        for q, args in [(name[:4], []), (name, ["--branch", "sibling"])]:
             with self.subTest(q=q, args=args):
                 self.assertEqual(self.query(q, *args)["items"], [])
+        dated, = self.query(name, "--as-of", "2026-01-02")["items"]
+        self.assertEqual(dated["applicability_state"], "historical_unknown")
+        self.assertFalse(dated["summary"] or dated.get("source_paths"))
         self.save(self.row("second", "requirement", "requirement", aliases=[name]))
         self.assertEqual(self.query(name)["items"], [])
 
@@ -445,7 +454,7 @@ class DomainTests(unittest.TestCase):
                 self.assertEqual(item["applicability_state"], "historical_or_out_of_scope")
                 self.assertEqual(item["branch"], "main")
                 self.assertEqual(item["target_branch"], "unknown")
-                self.assertEqual(item["freshness_state"], "fresh")
+                self.assertEqual(item["freshness_state"], "needs_recheck" if "--as-of" in extra else "fresh")
                 self.assertIn("unknown", item["warning"])
             self.assertFalse(items[new["id"]]["decision_history"][0]["applies_here"])
 

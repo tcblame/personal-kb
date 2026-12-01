@@ -68,11 +68,13 @@ def observation_errors(events: object) -> list[str]:
         return ["domain.observations must be a list"]
     for event in events:
         if not isinstance(event, dict) or set(event) - {
-            "field", "value", "date", "state", "basis", "evidence_refs", "target", "withdraws"
+            "field", "value", "date", "known_at", "state", "basis", "evidence_refs", "target", "withdraws"
         }:
             return ["observation must be an object with supported fields"]
         try:
             bounds(event.get("date"))
+            if "known_at" in event:
+                bounds(event["known_at"])
         except ValueError as exc:
             return [str(exc)]
         for key in ("field", "value"):
@@ -157,12 +159,16 @@ def view(events: list[dict], as_of: datetime, zone) -> list[dict]:
 
 
 def main(argv: list[str]) -> int:
+    from kb_retrieval_history import History
+
     parser = argparse.ArgumentParser(description="Read the history of one stable project object")
     parser.add_argument("object", help="Stable entity ID, title, or exact current/historical name")
     parser.add_argument("--project-id", required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--as-of", help="Latest known by the end of this period or at an offset timestamp")
     mode.add_argument("--history", action="store_true", help="Include dated events, candidates and evidence")
+    parser.add_argument("--known-at", default="", help="Latest time the evidence could have been known")
+    parser.add_argument("--effective-at", default="", help="Business effective time")
     parser.add_argument("--verify-assets", action="store_true", help="Verify archived evidence used on this page")
     parser.add_argument("--field", help="Limit output to one independent relationship or property")
     parser.add_argument("--branch", default="")
@@ -172,15 +178,19 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--limit", type=int, default=50)
     parser.add_argument("--offset", type=int, default=0)
     args = parser.parse_args(argv)
+    if args.history and (args.known_at or args.effective_at):
+        parser.error("--history cannot be combined with historical cutoff options")
     try:
         zone = ZoneInfo(args.timezone)
-        cutoff = bounds(args.as_of, zone)[1] if args.as_of else datetime.now(zone)
+        historical = History.parse(args.as_of, args.known_at, args.effective_at, zone=zone)
+        cutoff = historical.effective_at if historical else datetime.now(zone)
     except (ValueError, ZoneInfoNotFoundError) as exc:
         parser.error(str(exc))
     if args.offset < 0 or not 1 <= args.limit <= 500:
         parser.error("offset must be nonnegative and limit in 1..500")
     lookup = args.object.strip().casefold()
     matches = []
+    later_locators = []
     scope = {"branch": args.branch, "repo_id": args.repo, "environment": args.environment}
     for entry in kb_domain.load_graph()["entries"]:
         d = entry["domain"]
@@ -188,22 +198,44 @@ def main(argv: list[str]) -> int:
             continue
         if any(scope.get(key) != value for key, value in d.get("scope", {}).items()):
             continue
-        names = [d["entity_id"], entry.get("title", ""), *entry.get("aliases", [])]
+        static_names = [entry.get("title", ""), *entry.get("aliases", [])]
         events = d.get("observations", [])
-        names.extend(confirmed_names(events))
+        if historical:
+            visible, _ = historical.visible_events(entry)
+            established = historical.before_cutoff(d.get("known_at") or entry.get("ts")) or bool(visible)
+            if not established:
+                continue
+            names = [d["entity_id"], *confirmed_names(visible)]
+            if historical.declared(entry, d):
+                names.extend(static_names)
+            # A later name supplied by the caller can identify one established
+            # owner, but cannot add a second historical identity to the result.
+            elif lookup in {str(name).casefold() for name in static_names}:
+                later_locators.append(entry)
+            if lookup in {name.casefold() for name in confirmed_names(events)} - {
+                name.casefold() for name in confirmed_names(visible)
+            }:
+                later_locators.append(entry)
+        else:
+            names = [d["entity_id"], *static_names, *confirmed_names(events)]
         if lookup and lookup in {str(name).casefold() for name in names}:
             matches.append(entry)
-    if len(matches) > 1 and args.as_of:
+    if historical and not matches:
+        unique_later = {entry["id"]: entry for entry in later_locators}
+        if len(unique_later) == 1:
+            matches = list(unique_later.values())
+    if len(matches) > 1 and historical:
         # A dated positive match can disambiguate reuse only when every other
         # owner has a known, different name in that period.
         possible = []
         for entry in matches:
-            fields = view(entry["domain"].get("observations", []), cutoff, zone)
+            fields = historical.observations(entry)
             names = [row for row in fields if row["field"] == "name"]
             if (not names or names[0]["status"] == "uncertain"
                     or any(e["value"].casefold() == lookup for e in names[0]["observations"])
                     or lookup == entry["domain"]["entity_id"].casefold()
-                    or lookup in {str(x).casefold() for x in entry.get("aliases", [])}):
+                    or (historical.declared(entry, entry["domain"])
+                        and lookup in {str(x).casefold() for x in entry.get("aliases", [])})):
                 possible.append(entry)
         matches = possible
     if len(matches) != 1:
@@ -215,17 +247,19 @@ def main(argv: list[str]) -> int:
         events = sorted((e for e in d.get("observations", []) if not args.field or e["field"] == args.field),
                         key=lambda e: bounds(e["date"], zone))
         payload = {"status": "found", "entity_id": d["entity_id"], "entry_id": entry["id"],
-                   "owner_state": d["state"], "record_status": entry.get("status"),
-                   "project_id": d["project_id"], "record_rev": entry.get("record_rev") or kb_evidence.canonical_entry_revision(entry)}
+                   "project_id": d["project_id"]}
+        if not historical:
+            payload.update(owner_state=d["state"], record_status=entry.get("status"),
+                           record_rev=entry.get("record_rev") or kb_evidence.canonical_entry_revision(entry))
         if args.history:
             payload["history"] = [dict(e, observation_id=event_id(e)) for e in events[args.offset:args.offset + args.limit]]
             payload["total"] = len(events)
         else:
-            fields = view(events, cutoff, zone)
+            fields = historical.observations(entry, args.field) if historical else view(events, cutoff, zone)
             payload.update(as_of=cutoff.isoformat(), total=len(fields), fields=fields[args.offset:args.offset + args.limit])
-            owner_valid = (d.get("state") == "confirmed"
-                           and kb_domain.declaration_active(d, scope, now=cutoff)
-                           and entry.get("status", "") in kb_domain.CURRENT and not entry.get("superseded_by"))
+            owner_valid = kb_domain.declaration_active(d, scope, now=cutoff)
+            if not historical:
+                owner_valid = owner_valid and entry.get("status", "") in kb_domain.CURRENT and not entry.get("superseded_by")
             if not owner_valid:
                 payload["status"] = "needs_review"
         if args.verify_assets:
@@ -236,5 +270,7 @@ def main(argv: list[str]) -> int:
             payload["asset_errors"] = errors
             if errors:
                 payload["status"] = "needs_review"
+    if historical:
+        payload["historical_scope"] = historical.receipt()
     print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     return 0

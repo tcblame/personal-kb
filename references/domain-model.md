@@ -59,7 +59,7 @@ project alias owner still contributes to name ambiguity until reviewed.
 
 ## Retrieve or restore a project
 
-For an applicable earlier decision, supply `retrieve QUERY --as-of YYYY-MM-DD`; a calendar day ends in Asia/Shanghai and an offset timestamp can select a narrower point. The same date applies to both entities and replacement edges. Scope a replacement to the project and branch in which it took effect. Keep the predecessor available for the old presentation or other explicitly supported scope.
+For an applicable earlier decision, supply `retrieve QUERY --as-of YYYY-MM-DD`. A calendar day ends in Asia/Shanghai. An offset timestamp can select a narrower point. This sets both the knowledge cutoff and the business effective time. Use `--known-at` or `--effective-at` to set them independently. A missing clock defaults to the `--as-of` value, or to the current time when no shared cutoff was supplied. Scope a replacement to the project and branch in which it took effect. Use `known_at` on an entity, relationship or observation when the evidence became known at a different time. Keep the predecessor available for its earlier scope.
 
 ```bash
 python3 scripts/kb.py retrieve "example project subtitle requirements" --repo example-client --branch main --json
@@ -145,7 +145,8 @@ A scoped owner needs the corresponding --repo, --branch or --environment.
 Lookup accepts the ID, title, stored aliases or an evidenced historical name.
 Ambiguous names return candidates; follow an observation's target with another
 timeline lookup. Dates use Asia/Shanghai by default; use --timezone for another
-calendar zone. An as-of result describes the last known value, including its
+calendar zone. Timeline cutoffs also accept `--known-at` and `--effective-at`,
+using the same visibility rules as retrieval. An as-of result describes the last known value, including its
 actual observation date. Overlapping imprecise dates with different values are
 uncertain. Use --offset and --limit to page. History includes candidates and
 observation IDs. To correct a wrong statement, append a confirmed observation

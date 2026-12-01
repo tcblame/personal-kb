@@ -36,7 +36,8 @@ def build_identity() -> dict:
                              'unresolved-attempt-closeout', 'own-rollout-identity',
                              'domain-model-v1', 'project-graph-retrieval', 'scoped-supersession',
                              'dated-object-history', 'focused-action-recall', 'memory-gap-feedback',
-                             'contextual-project-routing', 'as-of-recall', 'paired-alias-learning', 'zstd-rollout-audit']}
+                             'contextual-project-routing', 'as-of-recall', 'paired-alias-learning', 'zstd-rollout-audit',
+                             'source-passages', 'dual-time-retrieval', 'source-bound-summary', 'optional-local-semantic']}
 
 
 def main(argv: list[str]) -> int:

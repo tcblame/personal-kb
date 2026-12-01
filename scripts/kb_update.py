@@ -357,7 +357,12 @@ def _main(argv: list[str]) -> int:
             except (TypeError, ValueError):
                 schema_version = 1
             needs_initial_snapshot = schema_version < 2 or "evidence_snapshots" not in entry
-            if args.refresh_evidence or needs_initial_snapshot:
+            summary_changed = (entry.get("summary_sources") != original_entry.get("summary_sources")
+                               or entry.get("source_paths") != original_entry.get("source_paths"))
+            bound_refresh = bool(entry.get("summary_sources")) and (
+                summary_changed or kb_evidence.verify_entry_evidence(entry, workspace)["state"] == "needs_recheck"
+            )
+            if args.refresh_evidence or needs_initial_snapshot or bound_refresh:
                 entry["schema_version"] = 2
                 entry["evidence_snapshots"] = kb_evidence.capture_evidence_snapshots(entry, workspace)
                 verification = kb_evidence.verify_entry_evidence(entry, workspace)
@@ -374,6 +379,7 @@ def _main(argv: list[str]) -> int:
                 entry,
                 workspace_dir=workspace,
                 require_fresh_snapshot=True,
+                verify_summary_sources=summary_changed,
             )
             if quality_errors:
                 sys.stderr.write("Entry quality validation failed:\n")

@@ -163,3 +163,34 @@ If the user separates a short object name and an action in the sentence, optiona
 When the task identifies an earlier conversation, keep its `codex://threads/ID` URI or `codex resume ID` in the focused lookup. A conversation reference can store the session UUID directly. An exact link alone returns a `locate_only` card with the owner's revision and any matching source labels under `related_via`. Open the referenced turn before using an answer. If the question independently matches the entry, the card keeps its usual evidence and applicability checks. A dated link lookup requires a supporting observation visible at the cutoff.
 
 When a project document changes, an exact, unique declared owner name of at least four characters can return a source locator in the selected repository and branch. A dated name must still be active. A historical date requires a ticket identifier for this fallback. A whole project alias used outside the project can locate a checked-out directory if its Git root, branch and project-owned source agree and the routing evidence identifies a single project. Read the indicated authority before adopting a decision. Keep an ambiguous project, a missing authority or an uncorroborated paraphrase open for clarification.
+
+## Exact identifiers and historical receipts
+
+An exact identifier can locate one record in the selected repository and branch.
+When its registered files substantiate the question, `evidence_passages`
+reports original text, inclusive line ranges, and the version read. Verify the
+passage against the task before adopting a decision. An exact identifier with
+insufficient topical evidence returns `locate_only` with an empty summary.
+Identical identifiers on another branch or in another project need their
+own scope and evidence.
+Passages detected as containing credentials are excluded from excerpts and
+local embedding inputs.
+
+Optional local semantic ranking is configured under
+`search.precision.local_semantic`. Set `model` to an absolute, existing
+embedding model snapshot with Safetensors weights and `python` to an
+interpreter with PyTorch and Transformers. The default `query_prefix` suits
+BGE Chinese embeddings. `max_passages` defaults to 32 and
+`timeout_seconds` to 30. The process loads local weights and exits after one
+batch. A failed or unconfigured model leaves lexical retrieval available.
+The passage reports `semantic_similarity` when scored. Similarity does not
+authorize a source or replace evidence relevance.
+
+`retrieve QUERY --as-of YYYY-MM-DD` checks both when evidence was knowable
+and when the business fact applied. Override either clock with `--known-at`
+or `--effective-at`. `historical_scope` records both resolved cutoffs in every
+output format. Historical output can use dated observations and committed files
+from a legacy record's registered repository and branch. An old record's
+current title, summary, present-day project suggestions and undated citations
+give no historical authority. When the cutoff has no qualifying evidence the
+known locator or a `historical_unknown` item gives the remaining uncertainty.

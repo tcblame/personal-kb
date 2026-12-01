@@ -30,13 +30,15 @@ def mentions(query: str, value: str) -> bool:
 class ProjectContext:
     def __init__(self, query: str, *, repo: str, branch: str, environment: str,
                  project_id: str, verify: Callable[[dict], dict], as_of: datetime | None = None,
-                 graph: dict | None = None, clarify: bool = False, allow_locator: bool = False):
+                 graph: dict | None = None, clarify: bool = False, allow_locator: bool = False,
+                 history=None):
         if graph is None:
             graph = kb_domain.load_graph()
         self.graph = graph
         self.query = query
         self.verify = verify
         self.as_of = as_of
+        self.history = history
         self.scope = {"repo_id": repo, "branch": branch, "environment": environment}
         grouped: dict[str, list[dict]] = {}
         for entry in graph["entries"]:
@@ -44,7 +46,7 @@ class ProjectContext:
         self.entities = {key: rows[0] for key, rows in grouped.items() if len(rows) == 1}
         self.duplicate_entities = sorted(key for key, rows in grouped.items() if len(rows) != 1)
         self.projects = {key: e for key, e in self.entities.items()
-                         if e["domain"]["entity_type"] == "project" and kb_domain.active(e, self.scope, now=as_of)}
+                         if e["domain"]["entity_type"] == "project" and self.active(e)}
         self.state = "unresolved"
         self.project_id = ""
         self.matches: list[str] = []
@@ -74,9 +76,11 @@ class ProjectContext:
         self._scoped_edges: list[tuple[str, dict]] = []
         self._checked_history: set[str] = set()
         for e in self.entities.values():
-            if not kb_domain.active(e, self.scope, now=as_of):
+            if not self.active(e):
                 continue
             for edge in e["domain"].get("relations", []):
+                if history and not history.declared(e, edge):
+                    continue
                 target = self.entities.get(edge["target"])
                 if (edge["type"] == "supersedes" and target
                         and target["domain"]["project_id"] == e["domain"]["project_id"]
@@ -90,7 +94,7 @@ class ProjectContext:
                         self._scoped_edges.append((edge["target"], e))
 
         self.locator = self._exact_source_locator() if allow_locator else None
-        if project_id and not self.project_id and not self.locator:
+        if project_id and not self.project_id and not self.locator and not (history and project_id in self.projects):
             raise ValueError("--project-id must name a current, evidenced project entity")
 
     def _exact_source_locator(self) -> dict | None:
@@ -114,7 +118,7 @@ class ProjectContext:
         owner, name = owners[0]
         d = owner["domain"]
         project = self.projects.get(d["project_id"])
-        if (owner.get("_archived") or d["entity_id"] not in self.entities or not kb_domain.active(owner, self.scope, now=self.as_of)
+        if (owner.get("_archived") or d["entity_id"] not in self.entities or not self.active(owner)
                 or not project or project.get("repo") != repo or project.get("branch") != branch
                 or project.get("_archived") or (self.matches and d["project_id"] not in self.matches)):
             return None
@@ -159,6 +163,15 @@ class ProjectContext:
         project = self.projects.get(project_id)
         return project is not None and self.current(project)
 
+    def active(self, entry: dict) -> bool:
+        if not self.history:
+            return kb_domain.active(entry, self.scope, now=self.as_of)
+        domain = entry["domain"]
+        explicit_known = "known_at" in domain
+        return (not entry.get("_deleted") and not entry.get("_archived")
+                and (not explicit_known or self.history.declared(entry, domain))
+                and kb_domain.declaration_active(domain, self.scope, now=self.as_of))
+
     def check_history(self, entity_id: str) -> None:
         """Verify replacement evidence when an endpoint becomes a candidate."""
         if entity_id in self._checked_history:
@@ -182,7 +195,12 @@ class ProjectContext:
         self._checked_history.add(entity_id)
 
     def current(self, entry: dict) -> bool:
-        return kb_domain.active(entry, self.scope, now=self.as_of) and self.verify(entry).get("state") == "fresh"
+        if not self.active(entry):
+            return False
+        if self.history:
+            domain = entry["domain"]
+            return self.history.declared(entry, domain) or bool(self.history.observations(entry))
+        return self.verify(entry).get("state") == "fresh"
 
     def eligible(self, entry: dict, *, include_noncurrent: bool = False) -> bool:
         if "domain" not in entry:
@@ -196,7 +214,10 @@ class ProjectContext:
             return False
         if include_noncurrent:
             return True
-        if not kb_domain.active(entry, self.scope, now=self.as_of) or not self._current_project(d["project_id"]):
+        project_known = self._current_project(d["project_id"])
+        dated_source = (self.history and d["project_id"] in self.projects
+                        and self.history.observations(entry))
+        if not self.active(entry) or not (project_known or dated_source):
             return False
         self.check_history(d["entity_id"])
         return d["entity_id"] not in self.replaced
@@ -230,7 +251,7 @@ class ProjectContext:
         if not self.project_id or limit <= 0:
             return []
         entries = [e for e in self.entities.values() if e["domain"]["project_id"] == self.project_id
-                   and kb_domain.active(e, self.scope, now=self.as_of)]
+                   and self.active(e)]
 
         def verified(entry: dict) -> bool:
             return self.eligible(entry, include_noncurrent=include_noncurrent) and self.current(entry)
@@ -243,8 +264,15 @@ class ProjectContext:
         terms = [t for t in re.findall(r"[a-zA-Z0-9_./:-]{2,}|[\u4e00-\u9fff]{2,}", residual) if t]
 
         from kb_timeline import confirmed_names
-        dated_names = {e["domain"]["entity_id"]: confirmed_names(e["domain"].get("observations", []))
-                       for e in entries}
+        dated_names = {
+            e["domain"]["entity_id"]: (
+                [event["value"] for field in self.history.observations(e)
+                 if field["field"] in {"name", "alias"} and field["status"] == "last_known"
+                 for event in field["observations"]]
+                if self.history else confirmed_names(e["domain"].get("observations", []))
+            )
+            for e in entries
+        }
 
         def relevance(entry: dict) -> int:
             fields = [entry.get("title", ""), *entry.get("aliases", []), *entry.get("trigger_terms", []),
@@ -286,6 +314,8 @@ class ProjectContext:
                     match_type = "entity_alias"
                 related[d["entity_id"]] = (e, {"type": match_type, "entity_id": d["entity_id"]})
             for edge in d.get("relations", []):
+                if self.history and not self.history.declared(e, edge):
+                    continue
                 target = self.entities.get(edge["target"])
                 if (not target or target["domain"]["project_id"] != self.project_id
                         or not kb_domain.declaration_active(edge, self.scope, now=self.as_of)):

@@ -225,7 +225,7 @@ def has_resolvable_evidence_ref(entry: dict[str, Any], workspace_dir: str | Path
     return False
 
 
-def _run_git(repo: Path, *args: str) -> tuple[int, str, str]:
+def _run_git(repo: Path, *args: str, preserve_output: bool = False) -> tuple[int, str, str]:
     with git_span(args, cwd=repo):
         proc = subprocess.run(
             ["git", *args],
@@ -235,7 +235,8 @@ def _run_git(repo: Path, *args: str) -> tuple[int, str, str]:
             encoding="utf-8",
             errors="replace",
         )
-    return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+    output = proc.stdout or ""
+    return proc.returncode, output if preserve_output else output.strip(), (proc.stderr or "").strip()
 
 
 def canonical_entry_revision(entry: dict[str, Any]) -> str:

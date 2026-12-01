@@ -21,6 +21,33 @@ Every durable record needs:
 
 Use `source_paths` only for files that semantically support the conclusion. Use `evidence_refs` for commits or conversation evidence. A fresh snapshot of an unrelated file does not make a record trustworthy. If a user preference is also recorded in a current state file, point to that file.
 
+For a summary whose conditions must follow the source, register `summary_sources`
+using the normal `remember --entry-b64` or `update --entry-b64` input:
+
+```json
+{
+  "source_paths": ["rules.md", "handbook.md"],
+  "summary_sources": [
+    {"source_path": "rules.md", "anchor": "Retention", "claim": "retention"},
+    {"source_path": "handbook.md", "anchor": "Retention", "claim": "retention"}
+  ]
+}
+```
+
+Use a unique Markdown heading to select the next paragraph, or a named field
+such as `Retention: 14 days`.
+Each source path must appear in `source_paths`. Give the same `claim` to sources
+that independently assert the same condition. Give independent conditions
+distinct claims. Optional `known_at`, `valid_from` and `valid_until` dates
+record when a source became known and when its assertion applies.
+
+`retrieve` reopens the bound passages on each read. Its `summary_state` is
+`verified`, `conflicted` or `unknown`. A conflict lists the different source
+passages, keeping the disputed claim out of the summary. Each passage reports
+the file, inclusive line range, and Git commit or local content version.
+A changed or missing source with no confirmed passage leaves the affected
+condition unknown. Existing records can add this binding on update.
+
 For retained evidence, use a typed reference with an opaque `asset_id` and a relative path. Keep manifest absolute paths out of the row:
 
 ```json

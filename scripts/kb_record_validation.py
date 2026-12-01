@@ -89,12 +89,15 @@ def strict_record_errors(
     *,
     workspace_dir: Path,
     require_fresh_snapshot: bool = True,
+    verify_summary_sources: bool = True,
 ) -> list[str]:
     from kb_domain import domain_errors, reference_errors
+    from kb_source_passages import binding_errors
     return [
         *domain_errors(entry),
         *reference_errors(entry),
         *metadata_errors(entry),
+        *binding_errors({**entry, "workspace_dir": str(workspace_dir)}, verify_sources=verify_summary_sources),
         *evidence_errors(
             entry,
             workspace_dir=workspace_dir,

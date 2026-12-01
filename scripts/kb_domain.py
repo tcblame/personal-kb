@@ -42,14 +42,14 @@ def _scope_errors(scope: Any, label: str) -> list[str]:
 def _validity_errors(value: dict, label: str) -> list[str]:
     errors = []
     dates = {}
-    for field in ("valid_from", "valid_until"):
+    for field in ("valid_from", "valid_until", "known_at"):
         if field not in value:
             continue
         try:
             dates[field] = _timestamp(value[field])
         except (ValueError, TypeError, AttributeError):
             errors.append(f"{label}.{field} must be an ISO date/time")
-    if len(dates) == 2 and dates["valid_from"] >= dates["valid_until"]:
+    if {"valid_from", "valid_until"} <= dates.keys() and dates["valid_from"] >= dates["valid_until"]:
         errors.append(f"{label} validity interval must be non-empty")
     return errors
 
@@ -63,7 +63,7 @@ def domain_errors(entry: dict[str, Any]) -> list[str]:
         return ["domain must be an object"]
     errors = []
     allowed = {"entity_id", "entity_type", "project_id", "repo_id", "state", "scope",
-               "relations", "observations", "valid_from", "valid_until"}
+               "relations", "observations", "valid_from", "valid_until", "known_at"}
     if set(d) - allowed:
         errors.append("domain has unsupported fields: " + ", ".join(sorted(set(d) - allowed)))
     for field in ("entity_id", "project_id"):
@@ -94,7 +94,7 @@ def domain_errors(entry: dict[str, Any]) -> list[str]:
         if not isinstance(relation, dict):
             errors.append(f"{label} must be an object")
             continue
-        if set(relation) - {"type", "target", "state", "scope", "evidence_refs", "valid_from", "valid_until"}:
+        if set(relation) - {"type", "target", "state", "scope", "evidence_refs", "valid_from", "valid_until", "known_at"}:
             errors.append(f"{label} has unsupported fields")
         if not isinstance(relation.get("type"), str) or relation["type"] not in model()["relations"]:
             errors.append(f"{label}.type is unsupported")

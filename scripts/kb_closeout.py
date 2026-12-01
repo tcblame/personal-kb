@@ -149,10 +149,15 @@ def _compact_retrieval_items(value: Any) -> list[dict[str, Any]]:
                 "kind": str(item.get("kind") or ""),
                 "freshness_state": str(item.get("freshness_state") or "legacy_unverified"),
                 "trust_tier": str(item.get("trust_tier") or ""),
-                **({"applicability_state": "locate_only"} if item.get("applicability_state") == "locate_only" else {}),
+                **({"applicability_state": "locate_only"} if _supports_location_only(item) else {}),
             }
         )
     return compact
+
+
+def _supports_location_only(item: dict[str, Any]) -> bool:
+    return (item.get("applicability_state") in {"locate_only", "historical_unknown"}
+            or item.get("summary_state") in {"unknown", "conflicted"})
 
 
 def _linked_retrieval_ids(payload: dict[str, Any], args: argparse.Namespace) -> list[str]:
@@ -465,7 +470,7 @@ def build_closeout(args: argparse.Namespace) -> dict[str, Any]:
         snapshot_ids = _dedupe(snapshot_ids)
         # A fresh child can still be location-only because its project evidence
         # changed. Checking just the child again during adoption misses that.
-        locate_only_ids = {i["entry_id"] for i in all_items if i.get("applicability_state") == "locate_only"}
+        locate_only_ids = {i["entry_id"] for i in all_items if _supports_location_only(i)}
         if linked_retrieval_ids and linked_retrieval_ids != retrieval_ids:
             raise ValueError("retrieval_snapshot conflicts with linked retrieval ids")
         linked_retrieval_ids = retrieval_ids

@@ -32,7 +32,11 @@ import kb_evidence
 import kb_domain
 import kb_project_view
 import kb_project_routing
+import kb_source_passages
+from kb_local_semantic import LocalSemantic
 from kb_project_routing import CHAT_LINK
+from kb_retrieval_history import History, apply_summary
+from kb_sensitive_scan import sensitive_findings
 from kb_kinds import VALID_KINDS, parse_kind_filter, parse_legacy_type_filter
 from kb_lib import (
     JsonlSafetyError,
@@ -645,7 +649,7 @@ def _linked_records(query, project, include_noncurrent, explicit_repo):
     ids = {value.lower() for value in CHAT_LINK.findall(query)}
     if not ids:
         return []
-    from kb_timeline import bounds, usable_events, view
+    from kb_timeline import bounds, usable_events
     from zoneinfo import ZoneInfo
 
     zone = ZoneInfo("Asia/Shanghai")
@@ -669,9 +673,9 @@ def _linked_records(query, project, include_noncurrent, explicit_repo):
                 continue
             if not project.eligible(entry, include_noncurrent=include_noncurrent):
                 continue
-            if project.as_of:
+            if project.history:
                 # An undated reference cannot establish what was known at a historical cutoff.
-                sources = [event for field in view(observations, project.as_of, zone)
+                sources = [event for field in project.history.observations(entry)
                            if field["status"] != "uncertain" for event in field["observations"]]
             else:
                 sources = [entry]
@@ -685,7 +689,7 @@ def _linked_records(query, project, include_noncurrent, explicit_repo):
                 for ref in source.get("evidence_refs") or []:
                     overlap = ids & _conversation_ids(ref)
                     threads.update(overlap)
-                    if overlap and ref.get("label") and len(labels) < 3:
+                    if overlap and ref.get("label") and len(labels) < 3 and not project.history:
                         pointer = {"threads": sorted(overlap), "label": _clip(str(ref["label"]), 160)}
                         if pointer not in labels:
                             labels.append(pointer)
@@ -1835,6 +1839,100 @@ def _recent_cutoff(value: str) -> datetime | None:
     return datetime.now() - timedelta(days=days)
 
 
+def _ticket_owners(query: str) -> tuple[str, list[dict]]:
+    codes = kb_source_passages.ticket_codes(query)
+    if not codes:
+        return "", []
+    matches = {}
+    for path in kb_domain._files():
+        for entry in read_jsonl(path):
+            if not entry.get("_deleted") and not entry.get("_archived"):
+                for code in codes:
+                    if kb_source_passages.owner_has_code(entry, code):
+                        matches.setdefault(code, []).append(entry)
+    if len(matches) == 1:
+        code, owners = next(iter(matches.items()))
+        if not any(other != code and kb_source_passages.same_family(code, other) for other in codes):
+            return code, owners
+    return "", []
+
+
+def _ticket_result(raw: dict, code: str, query: str, *, scoped, fallback, history,
+                   verification: dict, synonyms: dict, snippet_limit: int, semantic=None) -> dict | None:
+    domain = raw.get("domain") or {}
+    if scoped and scoped.state == "ambiguous":
+        return None
+    checks = {"owner": verification["state"]}
+    if domain and scoped:
+        project = scoped.projects.get(domain["project_id"])
+        if (not project or (scoped.matches and domain["project_id"] not in scoped.matches)
+                or domain["entity_id"] not in scoped.entities or not scoped.active(raw)):
+            return None
+        checks["project"] = scoped.verify(project)["state"]
+        scoped.check_history(domain["entity_id"])
+        if domain["entity_id"] in scoped.replaced or domain["entity_id"] in scoped.uncertain_replacements:
+            return None
+    elif not history and _is_noncurrent(raw):
+        return None
+    elif scoped and scoped.matches:
+        project = scoped.projects.get(scoped.matches[0])
+        if project and project["repo"] != raw["repo"]:
+            return None
+    if not history and set(checks.values()) - {"fresh", "needs_recheck", "legacy_unverified", "not_snapshotted"}:
+        return None
+    display_code = next((str(alias) for alias in raw.get("aliases", []) if str(alias).casefold() == code), code.upper())
+    item = {
+        "entry_id": raw["id"], "kind": raw["kind"], "title": display_code,
+        "repo": raw["repo"], "branch": raw["branch"], "summary": "",
+        "applicability_state": "locate_only", "freshness_state": "needs_recheck",
+        "trust_tier": "recheck", "freshness_scope": "local_head",
+        "locator_evidence": checks, "confidence": 1.0, "retrieval_score": 1.0,
+        "why_matched": "Unique owner of the identifier in the requested repository and branch",
+        "warning": "已定位编号。缺少足以回答该问题的原文。",
+    }
+    if domain:
+        item["domain"] = {key: domain[key] for key in ("entity_id", "entity_type", "project_id")}
+    if not history:
+        item["record_rev"] = raw.get("record_rev") or kb_evidence.canonical_entry_revision(raw)
+    cutoff = min(history.known_at, history.effective_at) if history else None
+    bound = kb_source_passages.resolve_summary(
+        raw, synonyms, known=history.known_at if history else None,
+        effective=history.effective_at if history else None, ticket_query=query,
+    )
+    passages = (bound.get("evidence_passages", []) if bound is not None else
+                kb_source_passages.find_passages(raw, query, synonyms, code=code, cutoff=cutoff, semantic=semantic))
+    if bound is not None:
+        apply_summary(item, bound, limit=snippet_limit, historical=bool(history))
+    elif passages:
+        status_values = [passage["status_value"] for passage in passages if passage.get("status_value")]
+        statuses = {" ".join(value.casefold().strip(".。").split()) for value in status_values}
+        state = "conflicted" if len(statuses) > 1 else "verified"
+        text = (status_values[0] if status_values else " | ".join(passage["text"] for passage in passages))
+        apply_summary(item, {
+            "summary": text if state == "verified" else "",
+            "summary_state": state, "evidence_passages": passages,
+        }, limit=snippet_limit, historical=bool(history))
+    elif history:
+        item["summary_state"] = "unknown"
+        item["warning"] = "已定位编号。无法依据截止时可知的来源确认当时状态。"
+    elif fallback and fallback["entry_id"] == raw["id"]:
+        for key in ("source_paths", "source_at_commit", "workspace_dir"):
+            if key in fallback and not sensitive_findings(fallback[key]):
+                item[key] = fallback[key]
+    else:
+        paths = [source.path for path in raw.get("source_paths", [])
+                 if isinstance(path, str) and (source := kb_source_passages.read_source(raw, path, strict_scope=True))
+                 and not sensitive_findings(source.path)]
+        if paths:
+            item["source_paths"] = paths[:3]
+    if passages and passages[0].get("commit"):
+        item["source_at_commit"] = {key: passages[0][key] for key in ("commit", "path")}
+    if history:
+        item["as_of"] = history.effective_at.isoformat()
+        item.pop("locator_evidence", None)
+    return item
+
+
 @timed("retrieve.build")
 @kb_git_reads.read_scope()
 @kb_evidence.with_verification_scope
@@ -1859,7 +1957,6 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
         link_only = not re.search(r"\w", topic)
         args = argparse.Namespace(**vars(args))
         args.query = chat[1] if link_only else topic
-    as_of = None
     period = getattr(args, "as_of", "")
     if not period and not getattr(args, "no_domain", False) and any(
             word in args.query for word in ("当时", "截至", "那天", "那一天")) and not any(
@@ -1868,13 +1965,8 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
         if len(dates) == 1:
             year, month, day = map(int, dates[0])
             period = f"{year:04d}-{month:02d}-{day:02d}"
-    if period:
-        from kb_timeline import bounds
-        from zoneinfo import ZoneInfo
-        if args.no_domain:
-            raise ValueError("--as-of requires domain history")
-        history_zone = ZoneInfo("Asia/Shanghai")
-        as_of = bounds(period, history_zone)[1]
+    history = History.parse(period, getattr(args, "known_at", ""), getattr(args, "effective_at", ""))
+    as_of = history.effective_at if history else None
     evidence_cache: dict[str, dict[str, Any]] = {}
 
     def verify_once(entry: dict) -> dict:
@@ -1892,7 +1984,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
     routing = {}
     if not getattr(args, "no_domain", False):
         graph = kb_domain.load_graph()
-        if not (period or args.project_id):
+        if not (history or args.project_id):
             with span("retrieve.project_routing"):
                 routing = kb_project_routing.suggest(
                     original_query, graph, cwd=None if args.global_search else Path.cwd(),
@@ -1911,6 +2003,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
     config = load_config()
     expand_requested = not link_only and bool(args.expand or config.get("search", {}).get("expand_queries", False))
     precision_config = config.get("search", {}).get("precision", {})
+    semantic = LocalSemantic.configured(precision_config.get("local_semantic"))
     max_query_variants = _bounded_int(
         precision_config.get("max_query_variants"),
         DEFAULT_MAX_QUERY_VARIANTS,
@@ -1940,7 +2033,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
         decision_subject_terms if prior_decision_query else _concrete_query_terms(args.query)
     )
     with span("retrieve.literal_anchors"):
-        literal_anchors = [] if args.no_plan else _literal_cjk_anchors(args.query)
+        literal_anchors = [] if args.no_plan or history else _literal_cjk_anchors(args.query)
     concrete_query_terms = list(dict.fromkeys([*concrete_query_terms, *literal_anchors]))
     # The URI scheme names the chat client, not the subject of the linked work.
     subjects = _query_subjects(CHAT_LINK.sub(" ", args.query))
@@ -1986,7 +2079,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
     rejected_nonactionable_count = 0
     query_group_payload: list[dict[str, str]] = []
 
-    if not args.no_session_briefs and not link_only:
+    if not args.no_session_briefs and not link_only and not history:
         query_group_payload.append({"name": "recent-session", "query": args.query})
         with span("retrieve.session_briefs"):
             recent_briefs = kb_session_brief.search_recent_briefs(
@@ -2044,13 +2137,13 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
         query_group_payload.append({"name": plan.name, "query": plan.query})
         group_args = argparse.Namespace(
             global_search=args.global_search,
-            search_in=args.search_in,
+            search_in="kb" if history else args.search_in,
             repo=args.repo,
             branch=args.branch,
             match_mode=plan.match_mode or args.match_mode,
         )
         stderr_capture = io.StringIO()
-        stderr_context = contextlib.nullcontext() if args.debug else contextlib.redirect_stderr(stderr_capture)
+        stderr_context = contextlib.nullcontext() if args.debug and not history else contextlib.redirect_stderr(stderr_capture)
         with stderr_context, span("retrieve.search_raw"):
             raw_results, ctx = kb_search._search_once(
                 query=plan.query,
@@ -2074,7 +2167,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
                 "query": plan.query,
                 "expanded": False,
                 "variant_index": 0,
-                "raw_results": [] if link_only else raw_results,
+                "raw_results": [] if link_only or (history and args.search_in == "summary") else raw_results,
             }
         )
 
@@ -2088,6 +2181,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
                 args.query, repo=reference_repo or args.repo, branch=reference_branch,
                 environment=getattr(args, "environment", ""),
                 project_id=getattr(args, "project_id", ""), verify=verify_once, as_of=as_of,
+                history=history,
                 graph=graph, clarify=not explicit_repo and routing.get("state") == "clarify",
                 allow_locator=not link_only and not args.global_search and args.search_in in ("kb", "all")
                 and bool((explicit_repo and args.branch) or local_scope),
@@ -2115,6 +2209,24 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
             return bool(timestamp and datetime.fromtimestamp(timestamp) >= recent_cutoff)
         return True
 
+    ticket_handled = False
+    if not link_only and (not args.global_search or locator) and args.search_in in ("kb", "all"):
+        ticket_code, ticket_owners = _ticket_owners(args.query)
+        if ticket_owners:
+            ticket_handled = True
+            lookup_repo, lookup_branch = reference_repo or explicit_repo, reference_branch
+            if locator and project_context:
+                lookup_repo, lookup_branch = project_context.scope["repo_id"], project_context.scope["branch"]
+            owners = [entry for entry in ticket_owners
+                      if entry.get("repo") == lookup_repo and entry.get("branch") == lookup_branch]
+            if len(owners) == 1 and lookup_repo and lookup_branch and matches_filters(owners[0]):
+                raw = owners[0]
+                locator = _ticket_result(raw, ticket_code, args.query, scoped=project_context,
+                                         fallback=locator, history=history, verification=verify_once(raw),
+                                         synonyms=synonyms, snippet_limit=max(80, args.max_snippet_chars), semantic=semantic)
+            else:
+                locator = None
+
     def format_entry(raw: dict) -> dict:
         if project_context and project_context.same_project(raw):
             return {**raw, "_same_project": True}
@@ -2137,28 +2249,46 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
             if entity_id in project_context.history_links:
                 links = project_context.history_links[entity_id]
                 item["decision_history"] = sorted(links, key=lambda link: link["applies_here"], reverse=True)[:4]
-            if as_of:
-                item["as_of"] = as_of.isoformat()
-                if project_context.eligible(raw):
-                    item["applicability_state"] = "historical_as_of"
-                observations = raw["domain"].get("observations")
-                if observations:
-                    from kb_timeline import view
-                    fields = view(observations, as_of, history_zone)
-                    lines, refs = [], []
-                    for field in fields:
-                        for event in field["observations"]:
-                            lines.append(f"{event['date']} {field['field']} ({field['status']}) {event['value']}")
-                            for ref in event["evidence_refs"]:
-                                if ref not in refs:
-                                    refs.append(ref)
-                    item["summary"] = _clip(" | ".join(lines), args.max_snippet_chars) if lines else "No confirmed observation by this date"
-                    item["evidence_refs"] = refs
             if entity_id in project_context.replaced:
                 item["superseded_in_scope_by"] = project_context.replaced[entity_id]
             if entity_id in project_context.uncertain_replacements:
                 item["applicability_state"] = "needs_review"
                 _append_warning(item, "A scoped replacement needs fresh evidence; do not assume this older requirement is current")
+
+    resolved_summaries = {}
+
+    def assess_summary(item: dict, raw: dict) -> dict:
+        if history:
+            dated = history.item(raw, item, query=args.query, synonyms=synonyms, snippet_limit=max(80, args.max_snippet_chars),
+                                 target_repo=reference_repo or explicit_repo, target_branch=reference_branch,
+                                 semantic=semantic)
+            if item.get("decision_history"):
+                # ProjectContext already rejected relationships known after the cutoff.
+                dated["decision_history"] = item["decision_history"]
+            return dated
+        if item.get("cross_project") or raw.get("branch") != reference_branch:
+            return item
+        entry_id = raw.get("id")
+        if entry_id not in resolved_summaries:
+            resolved_summaries[entry_id] = kb_source_passages.resolve_summary(raw, synonyms)
+            if (resolved_summaries[entry_id] is None and item["freshness_state"] == "needs_recheck"
+                    and not _is_noncurrent(raw)):
+                passages = kb_source_passages.find_passages(raw, args.query, synonyms,
+                                                           require_snapshot=True, semantic=semantic)
+                resolved_summaries[entry_id] = {
+                    "summary": " | ".join(passage["text"] for passage in passages),
+                    "summary_state": "verified" if passages else "unknown",
+                    "evidence_passages": passages,
+                }
+        bound = resolved_summaries[entry_id]
+        if bound is not None:
+            if raw.get("summary_sources") or not bound["evidence_passages"]:
+                item["title"] = raw.get("domain", {}).get("entity_id") or raw["id"]
+            item["key_files"] = []
+            item["source_paths"] = []
+            item.pop("evidence_refs", None)
+            apply_summary(item, bound, limit=max(80, args.max_snippet_chars))
+        return item
 
     learned_alias_owners: set[str] = set()
 
@@ -2189,7 +2319,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
                 count("retrieve.rejected_subject")
                 rejected_count += 1
                 continue
-            if not args.include_noncurrent and _is_noncurrent(raw):
+            if not history and not args.include_noncurrent and _is_noncurrent(raw):
                 continue
             if non_kb_maintenance_query and _is_personal_kb_runtime_entry(raw):
                 rejected_count += 1
@@ -2261,6 +2391,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
                 evidence=verify_once(raw),
             )
             annotate_domain(item, raw)
+            item = assess_summary(item, raw)
             if (
                 item.get("cross_project")
                 and item.get("kind") in {"issue", "pitfall", "experience", "implementation"}
@@ -2338,12 +2469,12 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
                 item["_score"] = round(score, 4)
                 candidates[entry_id] = item
 
-    if locator:
+    if locator or ticket_handled:
         # This answer locates one object. Neither session briefs nor neighbours
         # of the changed evidence supply verified claims about that object.
         candidates.clear()
-        owner = project_context.entities[locator["domain"]["entity_id"]]
-        if matches_filters(owner):
+        owner = project_context.entities.get(locator.get("domain", {}).get("entity_id")) if locator and project_context else None
+        if locator and (ticket_handled or (owner and matches_filters(owner))):
             candidates[locator["entry_id"]] = locator
     else:
         for batch in search_batches:
@@ -2387,7 +2518,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
     }
 
     expansion_variants: list[dict[str, Any]] = []
-    if expand_requested and not locator and len(raw_strong_ids) < 2:
+    if expand_requested and not locator and not ticket_handled and not history and len(raw_strong_ids) < 2:
         # At most four variants per planner query, each retaining at least one
         # original concrete anchor.  The original query itself was searched
         # above and is not repeated here.
@@ -2437,7 +2568,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
                     {"plan": plan.name, "query": variant}
                 )
 
-    if project_context and not locator:
+    if project_context and not locator and not ticket_handled and not (history and args.search_in == "summary"):
         with span("retrieve.domain_related"):
             related = [] if link_only else project_context.related(
                 set(candidates), limit=min(32, max(0, search_limit)), include_noncurrent=args.include_noncurrent)
@@ -2454,7 +2585,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
             if not matches_filters(raw):
                 continue
             if path["type"] == "conversation":
-                if verify_once(raw)["state"] != "fresh":
+                if not history and verify_once(raw)["state"] != "fresh":
                     continue
             else:
                 if not args.include_weak and not _subject_compatible(raw, args.query, subjects, subject_topics):
@@ -2482,16 +2613,14 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
                 item["summary"] = ""
                 item.pop("evidence_refs", None)
                 item["record_rev"] = raw.get("record_rev") or kb_evidence.canonical_entry_revision(raw)
-                if as_of:
-                    # Titles and file lists describe the current revision. Only the
-                    # matched dated citation identifies a source at this cutoff.
-                    domain = raw["domain"]
-                    item.update(as_of=as_of.isoformat(), title=domain["entity_id"], source_paths=[],
-                                key_files=[], matched_fields=[], matched_anchors=[],
-                                domain={k: domain[k] for k in ("entity_id", "entity_type", "project_id")})
+                if history:
+                    item = assess_summary(item, raw)
+                    if item.get("applicability_state") == "locate_only":
+                        item["related_via"] = path
                 _append_warning(item, "请打开所引会话，核对原话和当前问题的适用范围。")
             else:
                 annotate_domain(item, raw)
+                item = assess_summary(item, raw)
             item["query_groups"] = ["linked-chat" if path["type"] == "conversation" else "project-graph"]
             item["why_matched"] = "verified evidence link: " + path["type"]
             item["_score"] = 2.5 + _freshness_rank(item["freshness_state"])
@@ -2508,8 +2637,8 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
     for item in items:
         item.pop("_score", None)
         entity_id = item.get("domain", {}).get("entity_id")
-        history = project_context.history_links.get(entity_id, []) if project_context else []
-        _check_branch_applicability(item, reference_repo or explicit_repo, reference_branch, history)
+        history_links = project_context.history_links.get(entity_id, []) if project_context else []
+        _check_branch_applicability(item, reference_repo or explicit_repo, reference_branch, history_links)
     items, freshness_filtered_count = _filter_freshness_items(
         items,
         include_noncurrent=args.include_noncurrent,
@@ -2553,8 +2682,13 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
     }
     if routing:
         payload["project_routing"] = routing
+    if history:
+        payload["historical_scope"] = history.receipt()
     if project_context:
-        payload["domain_context"] = project_context.payload()
+        domain_context = project_context.payload()
+        if history:
+            domain_context = {key: domain_context[key] for key in ("state", "project_id", "as_of", "scope")}
+        payload["domain_context"] = domain_context
         if getattr(args, "project_view", False):
             payload["project_view"] = kb_project_view.project_view(items, payload["domain_context"])
     if scope_anchors:
@@ -2588,7 +2722,7 @@ def _brief_result(payload: dict[str, Any]) -> dict[str, Any]:
         return payload
     brief = {key: payload[key] for key in (
         "retrieval_id", "query", "session_id", "topic_id", "mode", "repo", "hit_count",
-        "scope_anchors", "truncation", "project_view", "project_routing", "intent",
+        "scope_anchors", "truncation", "project_view", "project_routing", "intent", "historical_scope",
     ) if key in payload}
     context = payload.get("domain_context", {})
     if context and (payload.get("project_view") or context.get("project_id") or context.get("state") == "ambiguous"
@@ -2601,6 +2735,7 @@ def _brief_result(payload: dict[str, Any]) -> dict[str, Any]:
             "entry_id", "kind", "title", "summary", "repo", "branch", "freshness_state",
             "freshness_scope", "trust_tier", "applicability_state", "warning", "domain", "superseded_in_scope_by",
             "evidence_refs", "as_of", "related_via", "decision_history", "record_rev", "locator_evidence", "source_at_commit", "target_branch", "workspace_dir",
+            "summary_state", "evidence_passages",
         ) if hit.get(key)}
         sources = hit.get("source_paths") or hit.get("key_files") or []
         if sources:
@@ -2652,6 +2787,8 @@ def _print_markdown(payload: dict[str, Any]) -> None:
     rejected_weak = payload.get("rejected_weak_count", 0)
     if payload.get("project_routing"):
         sys.stdout.write("KB_PROJECT_ROUTING " + json.dumps(payload["project_routing"], ensure_ascii=False) + "\n")
+    if payload.get("historical_scope"):
+        sys.stdout.write("KB_HISTORICAL_SCOPE " + json.dumps(payload["historical_scope"], ensure_ascii=False) + "\n")
     if payload.get("domain_context", {}).get("state") in {"resolved", "ambiguous"}:
         sys.stdout.write("KB_PROJECT_CONTEXT " + json.dumps(payload["domain_context"], ensure_ascii=False) + "\n")
     suffix = ""
@@ -2684,7 +2821,8 @@ def _print_markdown(payload: dict[str, Any]) -> None:
         )
         sys.stdout.write(f"  why: {item.get('why_matched')}\n")
         if item.get("applicability_state") == "locate_only":
-            sys.stdout.write(f"  locate_only {item['domain']['entity_id']} rev={item['record_rev']}\n")
+            identity = item.get("domain", {}).get("entity_id", item["entry_id"])
+            sys.stdout.write(f"  locate_only {identity}\n")
             if item.get("workspace_dir"):
                 sys.stdout.write(f"  workspace: {item['workspace_dir']}\n")
             if item.get("source_at_commit"):
@@ -2697,6 +2835,10 @@ def _print_markdown(payload: dict[str, Any]) -> None:
         sources = item.get("source_paths") or item.get("key_files") or []
         if sources:
             sys.stdout.write(f"  sources: {', '.join(sources)}\n")
+        for passage in item.get("evidence_passages", []):
+            version = " @" + passage["commit"] if passage.get("commit") else ""
+            sys.stdout.write(f"  evidence {passage['path']}:{passage['line_start']}-{passage['line_end']}{version}\n")
+            sys.stdout.write(passage["text"] + "\n")
         if item.get("warning"):
             sys.stdout.write(f"  warning: {item.get('warning')}\n")
 
@@ -2738,7 +2880,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--current-file", "--active-file", action="append", default=[],
                         help="File currently in use, relative to the caller or absolute (up to four)")
     parser.add_argument("--project-id", default="", help="Resolve this evidenced domain project ID")
-    parser.add_argument("--as-of", default="", help="Evaluate dated domain records and replacement edges at this period or offset timestamp")
+    parser.add_argument("--as-of", default="", help="Use this period or offset timestamp for both historical clocks")
+    parser.add_argument("--known-at", default="", help="Latest time the source could have been known")
+    parser.add_argument("--effective-at", default="", help="Business time at which the rule must apply")
     parser.add_argument("--environment", default="", help="Domain applicability environment")
     parser.add_argument("--no-domain", action="store_true", help="Use the legacy lexical path without domain lookup")
     parser.add_argument("--project-view", action="store_true", help="Include a bounded current project view")
