@@ -98,7 +98,7 @@ Use only classified adoption in the normal path:
 
 Validate adopted IDs against retrieved hit IDs when available. Keep legacy `--used` only for compatibility tests.
 
-Session briefs are short-term context for the last 1-2 days. Require an explicit meaningful `--session-brief-summary`, keep only a small current set per repo/branch, roll off replaced decisions, and never pass brief IDs into long-term heat. A brief must not match a future task solely through generic tags such as `study` or `recent-session`.
+For a handoff across chats, devices or workers, link the task ledger or original artifact and state the last verified step, what remains unverified, and the next action under the agreed scope. A complete existing handoff is ready to use. If a recent KB brief is needed, use the explicit `--session-brief-summary` with that information. Session briefs cover the last 1-2 days. Keep only a small current set per repo/branch, roll off replaced decisions, and never pass brief IDs into long-term heat. A brief must not match a future task solely through generic tags such as `study` or `recent-session`.
 
 Every closeout event writes `session_brief_hit` and `session_brief_help`. Pass `--session-brief-hit` only when retrieval actually returned or consulted a recent brief; pass `--session-brief-help` only when that brief materially changed the completed answer. If neither flag is used, the event records explicit `false` values. Legacy closeouts that lack either field are missing telemetry, not negative evidence; audits must report `session_brief_telemetry_missing` and leave `session_brief_help_rate` as `null`.
 

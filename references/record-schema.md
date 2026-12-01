@@ -58,7 +58,7 @@ For retained evidence, use a typed reference with an opaque `asset_id` and a rel
 
 The `asset_id` must resolve through the local manifest before it is used. Public export keeps the opaque ID and relative category/path only.
 
-Records that only locate generated resume/interview artifacts must use `kind=map` and `artifact_locator=true`. Keep technical facts and user-confirmed decisions in separate records backed by code, config, logs, tests, current documentation, or explicit conversation evidence.
+One locator can point to a maintained catalog of generated artifacts. A new catalog item alone needs no new record or revision of that locator. When a particular version warrants independent lookup, record the version, source and verification boundary. Records that only locate generated resume/interview artifacts must use `kind=map` and `artifact_locator=true`. Keep technical facts and user-confirmed decisions on their own records backed by code, config, logs, tests, current documentation, or explicit conversation evidence.
 
 Use base64 through Python rather than browser-only `btoa`:
 

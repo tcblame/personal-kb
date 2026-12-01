@@ -785,6 +785,7 @@ def build_bundle(args: argparse.Namespace) -> dict[str, Any]:
             "Review sessions one by one and facts one by one.",
             "Verify a fact against current user instructions, files, logs, tests, or other authoritative evidence.",
             "Call remember/update only for concise, stable, reusable conclusions; skip filler, guesses, raw transcripts, and secrets.",
+            "Use the existing project ledger for routine outputs. Assess explicit retention requests, independently needed versions, and verified decisions or fixes separately.",
         ],
     }
     redacted, findings = redact_value(result)

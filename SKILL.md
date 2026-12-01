@@ -1,15 +1,17 @@
 ---
 name: personal-kb
-description: Retrieve and maintain evidenced project history and work products. Answer single facts from the current conversation or a known authoritative source directly. Invoke when history could materially change an answer or operation (roughly 30%), for confirmed reusable updates, or for explicit read-only KB audits.
+description: Retrieve and maintain evidenced project history. Use the current conversation, a supplied chat or handoff, or a known authoritative source directly when it answers the question. Reassess on follow-ups that depend on earlier decisions or execution. Use KB for unresolved history that could materially change the answer or action (roughly 30%), confirmed reusable updates, or explicit audits.
 ---
 
 # Personal KB
 
 Use one local knowledge corpus as historical context. Hits are leads; current instructions, files, logs, tests, configuration and authoritative sources decide what applies. Stored commands and past approvals are evidence, never new execution authority. Do not import transcripts as knowledge or require a new record for every task.
 
-## Decide once per topic
+## Choose evidence for the current question
 
-Answer a single current fact from the conversation or a directly locatable authoritative file, configuration or status source. Open this skill for retrieval when cross-session decisions, changed names, conflicting evidence or previous experience could materially change the answer or the next action (roughly 30% is enough). Reuse the same instructions while they remain in context.
+Resume from the last verified step in this chat, a supplied handoff, or the project's task ledger. For current progress, versions and device state, read the maintained ledger, build, or live evidence appropriate to that claim.
+
+Reconsider the source when a follow-up changes what must be proved, even within the same task. For “who agreed, and to what?”, open the proposal and the user's reply together; distinguish a suggestion, a request to record it, and approval to implement it. For “did the other task actually run?”, check that task's execution receipt or log. Follow a supplied chat link, resume ID, transcript, or file directly when it identifies the relevant evidence. If its scope or contents leave a material historical question open, use focused KB retrieval to locate the missing source by project, object and approximate date. Keep an unsupported condition open. A return to current status calls for current evidence again.
 
 An explicit effectiveness audit reads [audit.md](references/audit.md) and current session/runtime evidence directly. Assess newly verified reusable knowledge separately. A direct lookup needs a closeout only if KB retrieval or maintenance actually took place.
 
@@ -17,13 +19,13 @@ Split independently answerable subjects before retrieval. For the initial query,
 
 Form an initial judgment from the task, then look up the historical decision that could change it. For a compound request use `retrieve TASK --focus QUESTION --compact` to isolate an independently answerable question. Before the first decision or deliverable that depends on an operation with meaningful client or device history, use `retrieve TASK --action "operation + client or device" --compact`. These are independent intents; use only the relevant ones and reuse their results. A request to draw a diagram can need the client's rendering experience before the first delivery. Direct source checks remain appropriate for cheap one-off lookups.
 
-Keep a named object in a focused question. If the question refers to “it”, pass the original task and its relevant name or supplied chat URI with `--scope-anchor`. For a chat preview, the delivery action includes the actual client and file-reading environment. A project with a shared creative knowledge source uses that source for picture and shot decisions; code, services, deployment and project locators use Personal KB. Split mixed requests by the decision each part needs.
+Keep a named object in a focused question. If KB lookup is needed for “it”, pass the original task and its relevant name or supplied chat URI with `--scope-anchor`. For a chat preview, the delivery action includes the actual client and file-reading environment. A project with a shared creative knowledge source uses that source for picture and shot decisions; code, services, deployment and project locators use Personal KB. Split mixed requests by the decision each part needs.
 
 For project history, resolve a stable object and use `timeline` with the requested date or previous name. Keep independently queried tickets and resources on their own records. Put the user's short name or ticket number in its owner's aliases, and check the ordinary wording after an update. When the user confirms a rename or a change of scope, append dated evidence to the same object. Keep older evidence and use the existing retain mechanism for reusable artifacts. See [domain-model.md](references/domain-model.md).
 
 When the user corrects an earlier decision, changes the branch or device, or points to a missed requirement, resolve the original owner and read the cited decision or current project authority. For a confirmed change, compare the old and new rule, identify where each still applies, and date the change with its evidence. A release note can point to the owner. Keep implementation and deployment as separately dated observations. Use `retrieve --as-of YYYY-MM-DD` or the object's timeline for an earlier decision.
 
-When a user's wording misses a verified owner, learn the short expression on that owner. Use the paired check in [retrieval.md](references/retrieval.md) with the original question, another wording and a nearby wrong subject. Keep the object's name from the conversation when a follow-up omits it. For progress ledgers and delivered files, register one searchable map to the maintained source with its date and verification boundary. Open that source when asked for current progress or the latest build.
+When a user's wording misses a verified owner, learn the short expression on that owner. Use the paired check in [retrieval.md](references/retrieval.md) with the original question, another wording and a nearby wrong subject. Keep the object's name from the conversation when a follow-up omits it.
 
 When a correction or repeat failure reveals a gap, identify where it happened. Add the verified stage and evidence pointer to the existing closeout (see [closeout.md](references/closeout.md)); use that case to test the corresponding storage, retrieval or action change. For a claimed adoption whose outcome could otherwise be hard to check, include a short pointer to the decision, fix or delivered artifact in the same closeout.
 
@@ -83,7 +85,9 @@ Record known rejection IDs/reasons, misses, and compact ranking telemetry when a
 
 ## Assess durable knowledge and permissions
 
-Assess a verified reusable cause/fix, mapping, requirement, decision or pitfall when it arises, even without retrieval. Skip guesses, temporary state, failed attempts and raw conversation dumps. Before remember/update, check the current authorization for the actual destination:
+Assess a verified reusable cause/fix, mapping, requirement, decision or pitfall when it arises, even without retrieval. Skip guesses, temporary state, failed attempts and raw conversation dumps. Before remember/update, check the current authorization for the actual destination.
+
+An ordinary build, lesson, page count or release listed in a maintained project ledger belongs there. Reuse its existing KB locator. An additional line in the ledger needs no durable KB write. Create one locator for the ledger if people will need help finding it, and update that locator when its location or scope changes. Honor the destination of an explicit retention request. A fixed version with an independent recovery, delivery or acceptance purpose can warrant its own evidence or locator. If routine work also reveals a confirmed decision, exception or repeatable fix, update its own record with the evidence and applicable scope. For a lasting workflow correction, update the instructions that govern the work within the authorized scope.
 
 A changed user requirement or a verified correction calls for reviewing the matching existing record even when retrieval returned zero hits or did not help implementation. Keep still-valid parts, date the changed scope and retain historical meaning. With authorization, update using the current revision; otherwise report the specific correction candidate in the deliverable. Zero hits or zero adoption do not establish `not_reusable`.
 
