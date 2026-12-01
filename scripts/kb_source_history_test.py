@@ -134,6 +134,41 @@ class RetrievalReliabilityTests(unittest.TestCase):
         self.assertEqual(missing["summary_state"], "unknown")
         self.assertFalse(missing["summary"] or missing.get("source_paths"))
 
+    def test_historical_compound_question_returns_current_status_and_the_confirmed_rule(self):
+        heading = "## 物品续借与登记确认（2025-04-01）\n\n"
+        rule = "负责人明确借用者在下一位预约确认前可续借，超时但无人确认也可办理。"
+        document = (
+            "# 办理记录\n\n{confirmed}\n\n"
+            "## WK-482 相邻工单\n\n已确认物品续借必须先缴费。\n\n"
+            "## 处理顺序\n\n"
+            "1. **物品续借（WK-481）。** 已确认可续借，源码候选待验。\n"
+            "2. **物品借出（WK-482）。** 允许现场领取，流程待确认。\n\n"
+            "## 当前台账\n\n| 编号 | 当前状态 | 证据 |\n| --- | --- | --- |\n"
+            "| WK-481 | {status} | 已核对接口。 |\n"
+        )
+        self.write("register.md", document.format(confirmed="", status="仅有方案，发布尚待"))
+        self.commit("2025-04-01T10:00:00+08:00")
+        self.write("register.md", document.format(confirmed=heading + rule, status="隔离验收完成，发布尚待"))
+        accepted = self.commit("2025-04-02T12:00:00+08:00")
+        self.write("register.md", document.format(confirmed=heading + rule, status="生产已发布"))
+        published = self.commit("2025-04-03T12:00:00+08:00")
+        self.legacy("renewal", "WK-481 物品续借", ["register.md"], aliases=["WK-481"])
+
+        for date, status, commit in (("2025-04-02", "隔离验收完成，发布尚待", accepted),
+                                     ("2025-04-03", "生产已发布", published)):
+            hit, = self.retrieve("WK-481 物品续借的需求与实现状态", "--as-of", date)["items"]
+            self.assertIn(status, hit["summary"])
+            self.assertIn(rule.rstrip("。"), hit["summary"])
+            self.assertNotIn("缴费", str(hit))
+            self.assertNotIn("源码候选待验", str(hit))
+            self.assertEqual([p["commit"] for p in hit["evidence_passages"]], [commit, commit])
+        earlier, = self.retrieve("WK-481 物品续借的需求与实现状态", "--as-of", "2025-04-01")["items"]
+        self.assertEqual(earlier["summary"], "仅有方案，发布尚待")
+        self.assertIn("业务规则缺少", earlier["warning"])
+        status_only, = self.retrieve("WK-481 物品续借状态", "--as-of", "2025-04-02")["items"]
+        self.assertEqual(status_only["summary"], "隔离验收完成，发布尚待")
+        self.assertEqual(len(status_only["evidence_passages"]), 1)
+
     def test_bound_summary_rechecks_on_read_and_update_and_preserves_conflict_sources(self):
         self.write("rule.md", "# Pause control\n\nPause storage: Process memory only.\n\n## Notes\nFirst edition\n")
         self.write("handbook.md", "# Concordance\n\nPause storage: Process memory only.\n")

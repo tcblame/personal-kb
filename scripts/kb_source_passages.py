@@ -33,6 +33,14 @@ QUERY_GLUE = re.compile(r"\b(?:what|where|when|for|the|was|were|which|does|did|h
                         re.I)
 TICKET_STATE = re.compile(r"\b(?:status|state|progress|release[ds]?|deploy(?:ed|ment)?)\b|"
                           r"状态|进度|做到|阶段|发布|上线|部署|验收", re.I)
+TICKET_RULE = re.compile(r"\b(?:requirements?|rules?|conditions?|policy)\b|规则|需求|条件|边界|能否|允许", re.I)
+CONFIRMED_RULE = re.compile(r"\b(?:approved|confirmed|agreed)\b|已确认|经.{0,12}确认|"
+                            r"(?:用户|负责人|管理方).{0,55}(?:明确|确认|同意|批准)", re.I)
+RULE_CONDITION = re.compile(r"\b(?:may|must|only|cannot|before|after|unless|required)\b|"
+                            r"可(?:以)?|仅|须|必须|不得|禁止|允许|只在", re.I)
+UNSET_RULE = re.compile(r"待.{0,6}确认|未(?:经|获|能)?确认|拟议|待评审|待讨论|"
+                        r"\b(?:unconfirmed|proposed|pending approval|not (?:yet )?(?:approved|confirmed|agreed))\b", re.I)
+LABELLED_TICKET = re.compile(r"^\s*(?:[-+*]|\d+[.)])\s+\**([^*()（）:：。]{2,80})[（(]([^()（）]+)[）)]")
 EVIDENCE_INTENTS = (
     (re.compile(r"\b(?:initial|original|first|earliest)\b|原始|最初|最早|开始时|初版|首轮|起初|一开始", re.I),
      re.compile(r"\b(?:initial|original|first|earliest)\b|原始|最初|最早|初版|首轮|起初|一开始|原需求", re.I)),
@@ -328,6 +336,68 @@ def _ticket_status(lines: list[str], first: int, code: str) -> str:
     return columns[index] if index is not None and index < len(columns) else ""
 
 
+def asks_ticket_rule(query: str) -> bool:
+    return bool(TICKET_STATE.search(query) and TICKET_RULE.search(query))
+
+
+def _confirmed_ticket_rule(states: list[Candidate], terms: set[str], code: str, cutoff: datetime) -> dict | None:
+    candidates = []
+    checked = set()
+    topic_terms = {term for term in terms if len(term) >= 4 and not TICKET_RULE.search(term)}
+    for state in states:
+        source, lines = state.source, state.lines
+        if source.path in checked:
+            continue
+        checked.add(source.path)
+        # Link an unnumbered section only via a specific topic independently
+        # bound to this number in the same immutable version.
+        ownership = {}
+        for line in lines:
+            labelled = LABELLED_TICKET.match(line)
+            heading = HEADING.match(line)
+            if labelled:
+                topic, codes = labelled[1], ticket_codes(labelled[2])
+            elif heading:
+                topic, codes = heading[2], ticket_codes(heading[2])
+            else:
+                continue
+            if codes and _dated_passage(line, cutoff):
+                for term in _matched_terms(topic, topic_terms):
+                    ownership.setdefault(term, set()).update(codes)
+        for term in _matched_terms("\n".join(lines[state.first:state.last]), topic_terms):
+            ownership.setdefault(term, set()).add(code)
+        owned_terms = {term for term, owners in ownership.items() if owners == {code}}
+        for first, last, headings in _blocks(lines):
+            if not headings:
+                continue
+            heading = headings[-1][1]
+            head = " ".join(part[1] for part in headings)
+            body = "\n".join(lines[first:last])
+            if any(value != code and same_family(value, code) for value in ticket_codes(head + "\n" + body)):
+                continue
+            if (not body or body.lstrip().startswith("|") or len(body) > 1800 or LABELLED_TICKET.match(body)
+                    or sensitive_findings([head, body]) or not _dated_passage(f"{body}\n{head}", cutoff)):
+                continue
+            direct = code in ticket_codes(head)
+            linked = _matched_terms(heading, owned_terms)
+            if not direct and not linked:
+                continue
+            for clause in FACT_CLAUSE.split(body):
+                clause = clause.strip()
+                if (CONFIRMED_RULE.search(clause) and RULE_CONDITION.search(clause)
+                        and not UNSET_RULE.search(clause) and _dated_passage(clause, cutoff)):
+                    rank = (int(direct), max(map(len, linked), default=0))
+                    candidates.append((rank, source, first, last, lines, heading, clause))
+    if not candidates:
+        return None
+    rank = max(candidate[0] for candidate in candidates)
+    best = [candidate for candidate in candidates if candidate[0] == rank]
+    if len({candidate[-1] for candidate in best}) != 1:
+        return None
+    _, source, first, last, lines, heading, clause = best[0]
+    return {**source.passage(first, last, lines), "heading": heading, "rule_value": clause}
+
+
 def _dated_passage(text: str, cutoff: datetime) -> bool:
     for year, month, day, hour, minute, second, zone in DATE_IN_PROSE.findall(text):
         try:
@@ -516,6 +586,13 @@ def find_passages(entry: dict, query: str, synonyms: dict, *, code: str = "", cu
             output.append(passage)
         if len(output) >= 4:
             break
+    if states and cutoff and asks_ticket_rule(residual) and len({item.status for item in states}) == 1:
+        returned_sources = {(p["path"], p["version"]) for p in output}
+        rule = _confirmed_ticket_rule(
+            [item for item in ranked if (item.source.path, item.source.version) in returned_sources], terms, code, cutoff,
+        )
+        if rule:
+            output.append(rule)
     return output
 
 

@@ -1907,11 +1907,15 @@ def _ticket_result(raw: dict, code: str, query: str, *, scoped, fallback, histor
         status_values = [passage["status_value"] for passage in passages if passage.get("status_value")]
         statuses = {" ".join(value.casefold().strip(".。").split()) for value in status_values}
         state = "conflicted" if len(statuses) > 1 else "verified"
-        text = (status_values[0] if status_values else " | ".join(passage["text"] for passage in passages))
+        rules = [passage["rule_value"] for passage in passages if passage.get("rule_value")]
+        text = (" | ".join([status_values[0], *rules]) if status_values else
+                " | ".join(passage["text"] for passage in passages))
         apply_summary(item, {
             "summary": text if state == "verified" else "",
             "summary_state": state, "evidence_passages": passages,
         }, limit=snippet_limit, historical=bool(history))
+        if status_values and not rules and state == "verified" and kb_source_passages.asks_ticket_rule(query):
+            item["warning"] = "原文可证当时状态。业务规则缺少可归属的确认依据。"
     elif history:
         item["summary_state"] = "unknown"
         item["warning"] = "已定位编号。无法依据截止时可知的来源确认当时状态。"
