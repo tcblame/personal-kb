@@ -1,6 +1,7 @@
 """Construct dated results without exposing text from the current KB revision."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, tzinfo
 from pathlib import Path
@@ -9,6 +10,109 @@ import kb_evidence
 from kb_sensitive_scan import sensitive_findings
 from kb_source_passages import LOCAL_ZONE, find_passages, resolve_summary
 from kb_timeline import bounds, event_id, view
+
+
+_QUERY_HISTORY = re.compile(r"当时|截至|那一天|那天|\b(?:as of|at the time|on that day)\b", re.IGNORECASE)
+_PRESENT_CN = r"(?:现在|如今|目前|当前|今天|当下)"
+_PRESENT_EN = r"(?:now|today|(?:the\s+)?current\s+(?:state|status))\b"
+_CURRENT_COMPARISON = re.compile(
+    rf"(?:和|与|跟|对比|相比|比较|比)\s*{_PRESENT_CN}"
+    rf"|{_PRESENT_CN}(?:的?(?:状态|情况))?\s*(?:和|与|跟|比)\s*(?:当时|那时|过去)"
+    rf"|\b(?:and|versus|vs\.?|compare(?:d)?\s+(?:to|with))\s+{_PRESENT_EN}"
+    rf"|\b{_PRESENT_EN}\s+(?:and|versus|vs\.?)\s+then\b",
+    re.IGNORECASE,
+)
+_QUERY_TIME_TRANSLATION = str.maketrans("０１２３４５６７８９：＋－／．", "0123456789:+-/.")
+_QUERY_DATE = re.compile(
+    r"(?<!\d)(?P<year>[0-9]{4})\s*(?:年\s*(?P<month_cn>[0-9]{1,2})\s*月\s*"
+    r"(?P<day_cn>[0-9]{1,2})(?!\d)\s*[日号]?|(?P<sep>[-/])\s*"
+    r"(?P<month>[0-9]{1,2})\s*(?P=sep)\s*(?P<day>[0-9]{1,2})(?!\d))"
+)
+_SHORT_QUERY_DATE = re.compile(r"(?<!\d)[0-9]{1,2}\s*月\s*[0-9]{1,2}\s*[日号]")
+_RELATIVE_QUERY_DATE = re.compile(r"昨天|前天|今天|\b(?:yesterday|today)\b", re.IGNORECASE)
+_QUERY_CLOCK = re.compile(
+    r"^\s*(?:[Tt]\s*)?(?P<part>上午|下午|早上|晚上)?\s*(?P<hour>[0-9]{1,2})"
+    r"(?::(?P<minute>[0-9]{2})(?::(?P<second>[0-9]{2})(?P<fraction>\.[0-9]{1,6})?)?"
+    r"|[点时](?:(?P<half>半)|(?P<minute_cn>[0-9]{1,2})分)?)"
+    r"(?P<offset>[Zz]|[+-][0-9]{2}(?::?[0-9]{2})?)?"
+)
+_CLOCK_LITERAL = re.compile(
+    r"(?<![0-9A-Za-z零一二三四五六七八九十两])(?:[0-9]{1,2}\s*:\s*[0-9]{2}"
+    r"|[0-9零一二三四五六七八九十两]+\s*(?:点(?!击|位|开)|时(?!间|候|段))"
+    r"|[0-9]{1,2}\s*(?:am|pm)\b)", re.IGNORECASE
+)
+_UNRESOLVED_CLOCK = re.compile(
+    r"^\s*(?:上午|下午|凌晨|清晨|早上|中午|正午|傍晚|晚上|夜里|午夜|半夜|早晨|[0-9]+\s*[:.])"
+    r"|^(?:[Tt]\b|\s*[Tt](?=[0-9:+-]))"
+)
+_CLOCK_APPROXIMATION = re.compile(r"(?:大约|大概|约莫|(?<!预)约|差不多|\b(?:around|approximately))\s*$", re.IGNORECASE)
+_CLOCK_TAIL = re.compile(
+    r"^(?:[0-9A-Za-z:：]|\.\d|\s*(?:[+~～−/]|[-–—](?=\s*[0-9])|[点时分秒半](?=\d|\s|$)"
+    r"|(?:至|到)\s*[0-9零一二三四五六七八九十两]|左右|前后|之间|上下|(?:之[前后]|以前|以后)"
+    r"|[（(]?\s*(?:(?i:a\.?m\.?|p\.?m\.?|UTC|GMT|[ECMP][SD]T|CET|CEST|IST|JST|KST|BST|AEST|AEDT|Z)\b"
+    r"|(?:Africa|America|Antarctica|Arctic|Asia|Atlantic|Australia|Europe|Indian|Pacific|Etc)/[A-Za-z_]+)"
+    r"|北京时间|本地时间|时区))"
+)
+_QUERY_TIME_HINT = (
+    "请用 --as-of 2026-11-30T09:00:00+08:00 指定时刻，或同时给出 --known-at 与 --effective-at。"
+    "查询多个时间时请分别检索。"
+)
+
+
+def query_period(query: str, *, zone=LOCAL_ZONE) -> str:
+    if not _QUERY_HISTORY.search(query):
+        return ""
+    query = query.translate(_QUERY_TIME_TRANSLATION)
+    dates = list(_QUERY_DATE.finditer(query))
+    if not dates:
+        if _SHORT_QUERY_DATE.search(query) or _RELATIVE_QUERY_DATE.search(query):
+            raise ValueError("题面日期缺少年份或使用了相对日期，请补全具体年月日。" + _QUERY_TIME_HINT)
+        return ""
+    match = dates[0]
+    before, after = query[:match.start()], query[match.end():]
+    other_text = before + " " + after
+    if len(dates) != 1 or _CURRENT_COMPARISON.search(query) or _SHORT_QUERY_DATE.search(other_text):
+        raise ValueError("问题涉及多个时间范围。" + _QUERY_TIME_HINT)
+
+    year = int(match["year"])
+    month = int(match["month_cn"] or match["month"])
+    day = int(match["day_cn"] or match["day"])
+    period = f"{year:04d}-{month:02d}-{day:02d}"
+    clock = _QUERY_CLOCK.match(after)
+    if clock is None:
+        if _UNRESOLVED_CLOCK.match(after) or _CLOCK_LITERAL.search(other_text):
+            raise ValueError("问题中的日期带有无法确定的时刻。" + _QUERY_TIME_HINT)
+        return period
+
+    rest = after[clock.end():]
+    if (_CLOCK_TAIL.match(rest) or _CLOCK_LITERAL.search(before + " " + rest)
+            or _CLOCK_APPROXIMATION.search(before)):
+        raise ValueError("问题中的时刻、时区或时间范围无法确定。" + _QUERY_TIME_HINT)
+
+    hour = int(clock["hour"])
+    if part := clock["part"]:
+        if not 1 <= hour <= 12:
+            raise ValueError("带上午、下午等时段的小时应在 1 到 12 之间。" + _QUERY_TIME_HINT)
+        if part == "晚上" and hour == 12:
+            raise ValueError("晚上 12 点的日期归属无法确定。" + _QUERY_TIME_HINT)
+        hour = hour % 12 + (12 if part in ("下午", "晚上") else 0)
+    minute = "30" if clock["half"] else (clock["minute"] or clock["minute_cn"] or "0")
+    second = clock["second"] or "00"
+    fraction = clock["fraction"] or ""
+    stamp = f"{period}T{hour:02d}:{int(minute):02d}:{second}{fraction}"
+    try:
+        if offset := clock["offset"]:
+            # fromisoformat normalizes an out-of-range offset minute.
+            if offset.lower() != "z":
+                digits = offset[1:].replace(":", "")
+                if int(digits[:2]) > 23 or int(digits[2:] or "0") > 59:
+                    raise ValueError("invalid UTC offset")
+            stamp += offset.upper()
+        else:
+            stamp = datetime.fromisoformat(stamp).replace(tzinfo=zone).isoformat()
+        return bounds(stamp, zone)[1].isoformat()
+    except ValueError as exc:
+        raise ValueError("问题中的日期、时刻或时区无效。" + _QUERY_TIME_HINT) from exc
 
 
 @dataclass(frozen=True)

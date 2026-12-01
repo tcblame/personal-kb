@@ -176,6 +176,12 @@ own scope and evidence.
 Passages detected as containing credentials are excluded from excerpts and
 local embedding inputs.
 
+For a ticket's implementation status, use the status in its ledger. A question
+about both status and the approved condition can require another registered
+source. Read the condition under the same ticket, repository, branch and time
+scope. The receipt includes each supporting passage and its file version.
+When only the status is established, the receipt identifies the missing rule.
+
 Optional local semantic ranking is configured under
 `search.precision.local_semantic`. Set `model` to an absolute, existing
 embedding model snapshot with Safetensors weights and `python` to an
@@ -194,3 +200,10 @@ from a legacy record's registered repository and branch. An old record's
 current title, summary, present-day project suggestions and undated citations
 give no historical authority. When the cutoff has no qualifying evidence the
 known locator or a `historical_unknown` item gives the remaining uncertainty.
+
+A single historical cutoff written in the question can include a time. For
+example, `截至2026年11月30日上午9点` sets the cutoff to 09:00 in Asia/Shanghai.
+A timestamp with an explicit UTC offset uses that offset. A date alone runs
+through the end of that day. For an ambiguous time or a comparison of two
+dates, use a separate query with an explicit `--as-of` for each instant.
+An explicit `--known-at` or `--effective-at` overrides its own clock.

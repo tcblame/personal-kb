@@ -33,6 +33,10 @@ QUERY_GLUE = re.compile(r"\b(?:what|where|when|for|the|was|were|which|does|did|h
                         re.I)
 TICKET_STATE = re.compile(r"\b(?:status|state|progress|release[ds]?|deploy(?:ed|ment)?)\b|"
                           r"状态|进度|做到|阶段|发布|上线|部署|验收", re.I)
+STATUS_COLUMN = re.compile(r"\b(?:state|status|progress)\b|状态|进度", re.I)
+ACTUAL_COLUMN = re.compile(r"\b(?:actual|current|observed|present)\b|当前|目前|现行|实际", re.I)
+PLANNED_COLUMN = re.compile(r"\b(?:desired|expected|future|goal|planned|projected|target)\b|"
+                            r"目标|计划|规划|预期|预计|拟定", re.I)
 TICKET_RULE = re.compile(r"\b(?:requirements?|rules?|conditions?|policy)\b|规则|需求|条件|边界|能否|允许", re.I)
 CONFIRMED_RULE = re.compile(r"\b(?:approved|confirmed|agreed)\b|已确认|经.{0,12}确认|"
                             r"(?:用户|负责人|管理方).{0,55}(?:明确|确认|同意|批准)", re.I)
@@ -40,6 +44,8 @@ RULE_CONDITION = re.compile(r"\b(?:may|must|only|cannot|before|after|unless|requ
                             r"可(?:以)?|仅|须|必须|不得|禁止|允许|只在", re.I)
 UNSET_RULE = re.compile(r"待.{0,6}确认|未(?:经|获|能)?确认|拟议|待评审|待讨论|"
                         r"\b(?:unconfirmed|proposed|pending approval|not (?:yet )?(?:approved|confirmed|agreed))\b", re.I)
+PROPOSAL_SHIFT = re.compile(r"[,，]\s*(?:[\w]{0,16}?(?:建议|提议|拟议)|"
+                            r"[a-z\s-]{0,36}?\b(?:suggest(?:s|ed)?|propos(?:es|ed)|recommend(?:s|ed)?)\b)", re.I)
 LABELLED_TICKET = re.compile(r"^\s*(?:[-+*]|\d+[.)])\s+\**([^*()（）:：。]{2,80})[（(]([^()（）]+)[）)]")
 EVIDENCE_INTENTS = (
     (re.compile(r"\b(?:initial|original|first|earliest)\b|原始|最初|最早|开始时|初版|首轮|起初|一开始", re.I),
@@ -318,40 +324,44 @@ def _evidence_score(body_hits: set[str], heading_hits: set[str], frequency: dict
     return weighted + head * 1.5
 
 
-def _ticket_status(lines: list[str], first: int, code: str) -> str:
+def _ticket_status(lines: list[str], first: int, code: str) -> str | None:
+    """Return None outside a status table and an empty value when its status is unverified."""
     if not code or not lines[first].lstrip().startswith("|"):
-        return ""
+        return None
     columns = [part.strip() for part in lines[first].strip().strip("|").split("|")]
     if not columns or columns[0].strip("`*").casefold() != code:
-        return ""
+        return None
     header = first - 1
     while header >= 0 and lines[header].lstrip().startswith("|"):
         header -= 1
     header += 1
     if header + 2 > first or not re.fullmatch(r"[\s|:\-]+", lines[header + 1]):
-        return ""
+        return None
     labels = [part.strip() for part in lines[header].strip().strip("|").split("|")]
-    index = next((index for index, label in enumerate(labels)
-                  if re.search(r"\b(?:state|status|progress)\b|状态|进度", label, re.I)), None)
-    return columns[index] if index is not None and index < len(columns) else ""
+    status_columns = [index for index, label in enumerate(labels) if STATUS_COLUMN.search(label)]
+    if not status_columns:
+        return None
+    eligible = [index for index in status_columns if not PLANNED_COLUMN.search(labels[index])]
+    preferred = [index for index in eligible if ACTUAL_COLUMN.search(labels[index])] or eligible
+    return columns[preferred[0]] if len(preferred) == 1 and preferred[0] < len(columns) else ""
 
 
 def asks_ticket_rule(query: str) -> bool:
     return bool(TICKET_STATE.search(query) and TICKET_RULE.search(query))
 
 
-def _confirmed_ticket_rule(states: list[Candidate], terms: set[str], code: str, cutoff: datetime) -> dict | None:
+def _confirmed_ticket_rules(sources: list[tuple[Source, list[str]]], states: list[Candidate],
+                            terms: set[str], code: str, cutoff: datetime | None) -> list[dict]:
     candidates = []
-    checked = set()
     topic_terms = {term for term in terms if len(term) >= 4 and not TICKET_RULE.search(term)}
+    status_topics = {}
     for state in states:
-        source, lines = state.source, state.lines
-        if source.path in checked:
-            continue
-        checked.add(source.path)
+        body = "\n".join(state.lines[state.first:state.last])
+        status_topics.setdefault(state.source.path, set()).update(_matched_terms(body, topic_terms))
+    for source, lines in sources:
         # Link an unnumbered section only via a specific topic independently
         # bound to this number in the same immutable version.
-        ownership = {}
+        ownership = {term: {code} for term in status_topics.get(source.path, ())}
         for line in lines:
             labelled = LABELLED_TICKET.match(line)
             heading = HEADING.match(line)
@@ -361,41 +371,49 @@ def _confirmed_ticket_rule(states: list[Candidate], terms: set[str], code: str, 
                 topic, codes = heading[2], ticket_codes(heading[2])
             else:
                 continue
-            if codes and _dated_passage(line, cutoff):
+            if codes and (cutoff is None or _dated_passage(line, cutoff)):
                 for term in _matched_terms(topic, topic_terms):
                     ownership.setdefault(term, set()).update(codes)
-        for term in _matched_terms("\n".join(lines[state.first:state.last]), topic_terms):
-            ownership.setdefault(term, set()).add(code)
         owned_terms = {term for term, owners in ownership.items() if owners == {code}}
         for first, last, headings in _blocks(lines):
-            if not headings:
-                continue
-            heading = headings[-1][1]
+            heading = headings[-1][1] if headings else ""
             head = " ".join(part[1] for part in headings)
             body = "\n".join(lines[first:last])
-            if any(value != code and same_family(value, code) for value in ticket_codes(head + "\n" + body)):
+            context = f"{head}\n{body}"
+            codes = ticket_codes(context)
+            if any(value != code and same_family(value, code) for value in codes):
                 continue
             if (not body or body.lstrip().startswith("|") or len(body) > 1800 or LABELLED_TICKET.match(body)
-                    or sensitive_findings([head, body]) or not _dated_passage(f"{body}\n{head}", cutoff)):
+                    or ARCHIVE_HEADING.search(head) or UNSET_RULE.search(head) or sensitive_findings([head, body])
+                    or (cutoff is not None and not _dated_passage(context, cutoff))):
                 continue
-            direct = code in ticket_codes(head)
+            section_owner = next(
+                (match.group().casefold() for _, name, _ in reversed(headings)
+                 if (match := TICKET.match(name.lstrip("[【`*")))), "",
+            )
+            if section_owner and section_owner != code:
+                continue
+            headed = code in ticket_codes(head)
             linked = _matched_terms(heading, owned_terms)
-            if not direct and not linked:
+            if not headed and code not in codes and not linked:
                 continue
             for clause in FACT_CLAUSE.split(body):
-                clause = clause.strip()
-                if (CONFIRMED_RULE.search(clause) and RULE_CONDITION.search(clause)
-                        and not UNSET_RULE.search(clause) and _dated_passage(clause, cutoff)):
-                    rank = (int(direct), max(map(len, linked), default=0))
+                clause = PROPOSAL_SHIFT.split(clause, maxsplit=1)[0].strip()
+                direct = headed or code in ticket_codes(clause)
+                if ((direct or linked) and CONFIRMED_RULE.search(clause)
+                        and RULE_CONDITION.search(clause) and not UNSET_RULE.search(clause)):
+                    rank = (1, 0) if direct else (0, max(map(len, linked)))
                     candidates.append((rank, source, first, last, lines, heading, clause))
     if not candidates:
-        return None
-    rank = max(candidate[0] for candidate in candidates)
-    best = [candidate for candidate in candidates if candidate[0] == rank]
-    if len({candidate[-1] for candidate in best}) != 1:
-        return None
-    _, source, first, last, lines, heading, clause = best[0]
-    return {**source.passage(first, last, lines), "heading": heading, "rule_value": clause}
+        return []
+    best_rank = max(candidate[0] for candidate in candidates)
+    evidence = {}
+    for rank, source, first, last, lines, heading, clause in candidates:
+        if rank == best_rank and clause not in evidence:
+            evidence[clause] = {**source.passage(first, last, lines), "heading": heading, "rule_value": clause}
+            if len(evidence) == 2:
+                break
+    return list(evidence.values())
 
 
 def _dated_passage(text: str, cutoff: datetime) -> bool:
@@ -492,24 +510,27 @@ def find_passages(entry: dict, query: str, synonyms: dict, *, code: str = "", cu
     residual = TICKET.sub(lambda match: " " if same_family(match.group().casefold(), code) else match.group(), query)
     terms = _query_terms(residual, synonyms)
     terms -= {value for value in ticket_codes(query) if same_family(value, code)}
-    if not terms and not (code and cutoff):
+    active_intents = [feature for asked, feature in EVIDENCE_INTENTS if asked.search(query)]
+    compound_state = bool(code and asks_ticket_rule(residual))
+    ask_state = bool(code and (cutoff is not None or not active_intents) and TICKET_STATE.search(residual))
+    ask_state = ask_state or compound_state or bool(code and cutoff is not None and not terms)
+    if not terms and not ask_state:
         return []
     registered = {snap.get("source_path") for snap in (entry.get("evidence_snapshots") or [])
                   if isinstance(snap, dict) and snap.get("type") in {"git_file", "file"}}
-    sources = [source for value in entry.get("source_paths", [])
-               if isinstance(value, str) and (not require_snapshot or value in registered)
-               and (source := read_source(entry, value, cutoff, strict_scope=True))]
+    sources = []
+    for value in entry.get("source_paths", []):
+        if not isinstance(value, str) or (require_snapshot and value not in registered):
+            continue
+        source = read_source(entry, value, cutoff, strict_scope=True)
+        if source and not (PRIVATE_KEY_RE.search(source.text) or sensitive_findings(source.path)):
+            sources.append((source, source.text.splitlines()))
     matches = []
     frequency: dict[str, int] = {}
-    active_intents = [feature for asked, feature in EVIDENCE_INTENTS if asked.search(query)]
-    ask_state = cutoff and code and (not terms or TICKET_STATE.search(residual))
     focus = _focus(residual, synonyms)
     requested = _requested_measures(residual)
     billing = bool(code and not requested and BILLING_SUBJECT.search(residual))
-    for source in sources:
-        if PRIVATE_KEY_RE.search(source.text) or sensitive_findings(source.path):
-            continue
-        lines = source.text.splitlines()
+    for source, lines in sources:
         # A document declaring one identifier can contain unnumbered paragraphs.
         first_codes = {value for line in lines[:12] for value in ticket_codes(line) if same_family(value, code)}
         document_owner = code in first_codes and not (first_codes - {code})
@@ -532,7 +553,10 @@ def find_passages(entry: dict, query: str, synonyms: dict, *, code: str = "", cu
                 continue
             if cutoff and not _dated_passage(f"{body}\n{head}", cutoff):
                 continue
-            status = _ticket_status(lines, first, code) if ask_state and not ARCHIVE_HEADING.search(head) else ""
+            status = _ticket_status(lines, first, code) if ask_state else None
+            if status is not None and (not status or ARCHIVE_HEADING.search(head)):
+                continue
+            status = status or ""
             body_hits, heading_hits = _matched_terms(body, terms), _matched_terms(head, terms)
             for term in body_hits | heading_hits:
                 frequency[term] = frequency.get(term, 0) + 1
@@ -586,13 +610,8 @@ def find_passages(entry: dict, query: str, synonyms: dict, *, code: str = "", cu
             output.append(passage)
         if len(output) >= 4:
             break
-    if states and cutoff and asks_ticket_rule(residual) and len({item.status for item in states}) == 1:
-        returned_sources = {(p["path"], p["version"]) for p in output}
-        rule = _confirmed_ticket_rule(
-            [item for item in ranked if (item.source.path, item.source.version) in returned_sources], terms, code, cutoff,
-        )
-        if rule:
-            output.append(rule)
+    if compound_state and states and len({item.status for item in states}) == 1:
+        output.extend(_confirmed_ticket_rules(sources, states, terms, code, cutoff))
     return output
 
 

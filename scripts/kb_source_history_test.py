@@ -169,6 +169,106 @@ class RetrievalReliabilityTests(unittest.TestCase):
         self.assertEqual(status_only["summary"], "隔离验收完成，发布尚待")
         self.assertEqual(len(status_only["evidence_passages"]), 1)
 
+    def test_split_ticket_evidence_answers_current_and_historical_queries(self):
+        status = "隔离验收完成，生产发布待办"
+        rule = "负责人明确借用者在下一位预约确认前可续借，超时但无人确认也可办理。"
+        compound = "WK-481 物品续借的需求与实现状态"
+        self.write("register.md", "# 办理台账\n\n| 编号 | 当前状态 |\n| --- | --- |\n"
+                                  f"| WK-481 | {status} |\n| WK-482 | 退款已发布 |\n")
+        self.write("neighbour.md", "# WK-482 物品续借确认\n\n负责人明确物品续借必须先缴费。\n")
+        self.write("unowned.md", "# 物品续借确认\n\n负责人明确物品续借仅限工作日。\n")
+        self.write("ambiguous.md", "# 办理条件\n\n- **物品续借（WK-481）。**\n"
+                                    "- **物品续借（WK-482）。**\n\n"
+                                    "## 物品续借确认\n\n负责人明确物品续借须交押金。\n")
+        self.write("archived.md", "# WK-481 物品续借\n\n## 历史记录\n\n负责人明确物品续借仅支持线下。\n")
+        self.write("draft.md", "# WK-481 物品续借\n\n负责人明确物品续借须提供证件，尚待确认。\n")
+        initial = self.commit("2025-04-01T12:00:00+08:00")
+        self.write("approval.md", f"# WK-481 物品续借确认\n\n{rule}\n")
+        accepted = self.commit("2025-04-02T12:00:00+08:00")
+        self.legacy("renewal", "WK-481 物品续借",
+                    ["register.md", "approval.md", "neighbour.md", "unowned.md", "ambiguous.md", "archived.md", "draft.md"],
+                    aliases=["WK-481"])
+        for output in ("--compact", "--brief", "--json", ""):
+            for flags in ((), ("--as-of", "2025-04-02")):
+                with self.subTest(output=output, flags=flags):
+                    result = self.retrieve(compound, *flags, output=output)
+                    content = str(result)
+                    for expected in (status, rule.rstrip("。"), "register.md", "approval.md", accepted):
+                        self.assertIn(expected, content)
+                    for rejected in ("退款", "缴费", "工作日", "押金", "线下", "证件"):
+                        self.assertNotIn(rejected, content)
+                    if output:
+                        hit, = result["items"]
+                        self.assertEqual(hit["summary_state"], "verified")
+                        self.assertEqual([p["path"] for p in hit["evidence_passages"]], ["register.md", "approval.md"])
+                    status_result = str(self.retrieve("WK-481 物品续借状态", *flags, output=output))
+                    self.assertIn(status, status_result)
+                    self.assertNotIn("approval.md", status_result)
+        concise, = self.retrieve("WK-481 status")["items"]
+        self.assertEqual(concise["summary"], status)
+        too_early, = self.retrieve(compound, "--as-of", "2025-04-01")["items"]
+        self.assertEqual(too_early["summary"], status)
+        self.assertIn("业务规则缺少", too_early["warning"])
+        self.assertEqual([p["commit"] for p in too_early["evidence_passages"]], [initial])
+        self.assertEqual(self.retrieve(compound, branch="preview")["items"], [])
+
+    def test_split_ticket_rules_surface_conflicting_confirmations(self):
+        self.write("register.md", "| 编号 | 当前状态 |\n| --- | --- |\n| WK-481 | 隔离验收完成 |\n")
+        self.write("first.md", "# WK-481 物品续借确认\n\n负责人明确物品续借可在线上办理。\n")
+        self.write("second.md", "# WK-481 现场办理确认\n\n负责人明确物品续借仅可在现场办理。\n")
+        self.commit()
+        self.legacy("renewal", "WK-481 物品续借", ["register.md", "first.md", "second.md"], aliases=["WK-481"])
+        for flags in ((), ("--as-of", "2025-04-01")):
+            with self.subTest(flags=flags):
+                hit, = self.retrieve("WK-481 物品续借的需求与实现状态", *flags)["items"]
+                self.assertEqual(hit["summary_state"], "conflicted")
+                self.assertNotIn("办理", hit["summary"])
+                self.assertEqual({p["path"] for p in hit["evidence_passages"]}, {"register.md", "first.md", "second.md"})
+
+    def test_ticket_state_uses_actual_column_and_does_not_adopt_plans(self):
+        self.write("register.md", "# 续借台账\n\n"
+                                  "| 编号 | 目标状态 | 当前状态 |\n| --- | --- | --- |\n"
+                                  "| S-811 | 生产已发布 | 隔离验收完成，尚未发布 |\n\n"
+                                  "| 编号 | 计划状态 |\n| --- | --- |\n"
+                                  "| S-812 | 续借页面已发布 |\n")
+        self.commit()
+        for identifier in ("S-811", "S-812"):
+            self.legacy(identifier, f"{identifier} 续借页面", ["register.md"], aliases=[identifier])
+        for flags in ((), ("--as-of", "2025-04-01")):
+            with self.subTest(flags=flags, source="actual"):
+                actual, = self.retrieve("S-811 续借页面发布状态", *flags)["items"]
+                self.assertEqual(actual.get("summary"), "隔离验收完成，尚未发布")
+                self.assertEqual(actual.get("summary_state"), "verified")
+            with self.subTest(flags=flags, source="planned"):
+                only_plan, = self.retrieve("S-812 续借页面发布状态", *flags)["items"]
+                self.assertFalse(only_plan.get("summary") or only_plan.get("evidence_passages"))
+                self.assertEqual(only_plan["applicability_state"], "locate_only")
+
+    def test_ticket_rule_requires_same_approval_and_own_section(self):
+        self.write("register.md", "| 编号 | 当前状态 |\n| --- | --- |\n| S-811 | 隔离验收完成 |\n")
+        examples = {
+            "提案转述": ("# S-811 物品续借", "用户确认先把方案记入台账，开发人员建议借用人可以在他人接单后续借。"),
+            "其他编号": ("# S-811 关联材料\n\n## P-332 设备外借审批条件", "用户明确同意设备外借必须先缴费。"),
+            "待确认章节": ("# S-811 业务讨论\n\n## 待确认的提案", "负责人明确物品续借仅支持线下。"),
+            "直接批准": ("# S-811 物品续借", "用户明确同意借用人可以在他人接单后续借。"),
+            "子段补充": ("# S-811 物品续借确认\n\n## 适用边界",
+                       "用户在本会话明确“按此实施”，确认借用本人在下一位接单前可续借（包含到点但未接单）。"),
+        }
+        for index, (label, (heading, rule)) in enumerate(examples.items(), start=1):
+            self.write("approval.md", f"{heading}\n\n{rule}\n")
+            self.commit(f"2025-04-0{index}T12:00:00+08:00")
+        self.legacy("renewal", "S-811 物品续借", ["register.md", "approval.md"], aliases=["S-811"])
+        for index, (label, (_, rule)) in enumerate(examples.items(), start=1):
+            with self.subTest(label=label):
+                hit, = self.retrieve("S-811 物品续借的需求与实现状态", "--as-of", f"2025-04-0{index}")["items"]
+                if index < 4:
+                    self.assertEqual(hit.get("summary"), "隔离验收完成")
+                    self.assertEqual([p["path"] for p in hit["evidence_passages"]], ["register.md"])
+                    self.assertIn("业务规则缺少", hit["warning"])
+                else:
+                    self.assertIn(rule.rstrip("。"), hit["summary"])
+                    self.assertEqual([p["path"] for p in hit["evidence_passages"]], ["register.md", "approval.md"])
+
     def test_bound_summary_rechecks_on_read_and_update_and_preserves_conflict_sources(self):
         self.write("rule.md", "# Pause control\n\nPause storage: Process memory only.\n\n## Notes\nFirst edition\n")
         self.write("handbook.md", "# Concordance\n\nPause storage: Process memory only.\n")
@@ -269,7 +369,9 @@ class RetrievalReliabilityTests(unittest.TestCase):
                                   "The reviewer approved the routing mockup with local sample records. "
                                   "Production testing remains pending.\n\n"
                                   "## Service Release\n\n"
-                                  "The production routing service was deployed after the load test.\n")
+                                  "The production routing service was deployed after the load test.\n\n"
+                                  "## Current register\n\n| Ticket | Current status |\n| --- | --- |\n"
+                                  "| WK-765 | Published after the production load test |\n")
         self.commit()
         self.legacy("routing-approval", "WK-765 routing tool", ["features.md"], aliases=["WK-765"])
         hit, = self.retrieve("WK-765 routing prototype approval")["items"]
@@ -277,6 +379,8 @@ class RetrievalReliabilityTests(unittest.TestCase):
         self.assertIn("reviewer approved the routing mockup", hit["summary"])
         self.assertNotIn("refresh indicator", str(hit))
         self.assertNotIn("was deployed after", str(hit))
+        before_release, = self.retrieve("WK-765 routing prototype approval before service release")["items"]
+        self.assertEqual(before_release["evidence_passages"], hit["evidence_passages"])
 
     def test_legacy_code_proof_reopens_a_git_file_below_its_registered_workspace(self):
         source = "scheduler.py"

@@ -538,6 +538,91 @@ class DomainTests(unittest.TestCase):
         end = self.query("灯塔系统", "--as-of", "2026-10-23")
         self.assertIn("service deployed", next(i["summary"] for i in end["items"] if i["entry_id"] == newer["id"]))
 
+        natural = self.query("请查 2026年10月23日09:00 当时灯塔系统")
+        self.assertNotIn("service deployed", json.dumps(natural))
+        self.assertEqual(natural["historical_scope"], {
+            "known_at": "2026-10-23T09:00:00+08:00",
+            "effective_at": "2026-10-23T09:00:00+08:00",
+        })
+
+    def test_natural_historical_cutoffs_preserve_precision(self):
+        for query, cutoff in (
+            ("截至2026年11月30日上午9点 T014", "2026-11-30T09:00:00+08:00"),
+            ("截至2026年11月30日上午9点半 T014", "2026-11-30T09:30:00+08:00"),
+            ("截至2026年11月30日早上9点 T014", "2026-11-30T09:00:00+08:00"),
+            ("截至2026年11月30日晚上11点45分 T014", "2026-11-30T23:45:00+08:00"),
+            ("2026年11月30日下午9:30:42 当时灯塔系统", "2026-11-30T21:30:42+08:00"),
+            ("截至2026年11月30日上午12点", "2026-11-30T00:00:00+08:00"),
+            ("2026年11月30日下午12点 当时灯塔系统", "2026-11-30T12:00:00+08:00"),
+            ("截至２０２６年１１月３０日９：００灯塔系统", "2026-11-30T09:00:00+08:00"),
+            ("As of 2026-11-30T01:00:00Z what applied?", "2026-11-30T01:00:00+00:00"),
+            ("As of 2026-11-30 09:00:05.25-02:30 what applied?", "2026-11-30T09:00:05.250000-02:30"),
+            ("截至 2026/11/30 09:00 T014", "2026-11-30T09:00:00+08:00"),
+            ("截至2026年11月30日09:00，合同约定的预约规则是什么", "2026-11-30T09:00:00+08:00"),
+            ("截至2026-11-30 09:00 API 已上线吗", "2026-11-30T09:00:00+08:00"),
+            ("截至2026-11-30 09:00 API 版本 1.2 已上线吗", "2026-11-30T09:00:00+08:00"),
+            ("截至2026年11月30日09:00，台账里的当前状态是什么", "2026-11-30T09:00:00+08:00"),
+            ("As of 2026-11-30T01:00:00Z, what was the current status?", "2026-11-30T01:00:00+00:00"),
+            ("2026年11月30日 那天灯塔系统", "2026-11-30T23:59:59.999999+08:00"),
+        ):
+            with self.subTest(query=query):
+                result = self.query(query)
+                self.assertEqual(result["historical_scope"], {"known_at": cutoff, "effective_at": cutoff})
+
+        for query in ("当时灯塔系统", "当前灯塔系统在 2026-11-30 演练计划的状态", "T014 2026-11-30"):
+            with self.subTest(query=query):
+                self.assertNotIn("historical_scope", self.query(query))
+
+    def test_natural_historical_cutoffs_require_clarification_for_uncertain_times(self):
+        for query in (
+            "截至2026年11月30日早上灯塔系统",
+            "截至2026年11月30日上午九点灯塔系统",
+            "截至2026年11月30日约9:00灯塔系统",
+            "截至2026年11月30日9点左右",
+            "截至2026年11月30日09:00 到 10:00灯塔系统",
+            "截至2026年11月30日25:00灯塔系统",
+            "As of 2026-11-30T01:00:00+01:99 what applied?",
+            "As of 2026-11-30 01:00:00 UTC-5 what applied?",
+            "As of 2026-11-30 09:00 PM what applied?",
+            "截至2026年11月30日09:00 对比2026年11月29日09:00",
+            "2026年11月30日当时对比12月1日有什么区别",
+            "2026年11月30日09:00 当时和现在有什么区别",
+            "2026年11月30日09:00 当时和当前有什么区别",
+            "As of 2026-11-30T01:00:00Z, how did the status compare with today?",
+            "截至11月30日上午9点，T014是什么状态",
+            "截至昨天上午9点，T014是什么状态",
+        ):
+            with self.subTest(query=query):
+                code, output, _ = self.call("retrieve", query, "--json")
+                self.assertEqual(code, 2)
+                result = json.loads(output)
+                self.assertEqual(result["error"]["code"], "invalid_request")
+                self.assertIn("--as-of", result["error"]["message"])
+                self.assertFalse(result["items"])
+
+    def test_explicit_historical_cutoffs_take_precedence_over_query_text(self):
+        query = "2026年11月30日09:00 当时灯塔系统的状态是什么"
+        ambiguous = "2026年11月30日09:00 当时和现在灯塔系统有什么区别"
+        inferred = "2026-11-30T09:00:00+08:00"
+        known = "2026-11-29T04:15:10+08:00"
+        effective = "2026-11-28T13:00:00+08:00"
+        for text, flags, scope in (
+            (query, ("--known-at", known), {"known_at": known, "effective_at": inferred}),
+            (query, ("--effective-at", effective), {"known_at": inferred, "effective_at": effective}),
+            (ambiguous, ("--as-of", known), {"known_at": known, "effective_at": known}),
+            (ambiguous, ("--known-at", known, "--effective-at", effective),
+             {"known_at": known, "effective_at": effective}),
+            (ambiguous, ("--as-of", "2026-11-27", "--known-at", known, "--effective-at", effective),
+             {"known_at": known, "effective_at": effective}),
+        ):
+            with self.subTest(text=text, flags=flags):
+                self.assertEqual(self.query(text, *flags)["historical_scope"], scope)
+        for flag in ("--known-at", "--effective-at"):
+            with self.subTest(flag=flag):
+                code, output, _ = self.call("retrieve", ambiguous, flag, known, "--json")
+                self.assertEqual(code, 2)
+                self.assertIn("同时给出 --known-at 与 --effective-at", json.loads(output)["error"]["message"])
+
     def test_unrelated_project_and_replacement_skip_evidence_io(self):
         remote = "remote-project"
         self.save(self.row(remote, "project", "map", project=remote, repo="elsewhere", aliases=["外地项目"]))

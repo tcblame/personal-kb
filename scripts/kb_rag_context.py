@@ -35,7 +35,7 @@ import kb_project_routing
 import kb_source_passages
 from kb_local_semantic import LocalSemantic
 from kb_project_routing import CHAT_LINK
-from kb_retrieval_history import History, apply_summary
+from kb_retrieval_history import History, apply_summary, query_period
 from kb_sensitive_scan import sensitive_findings
 from kb_kinds import VALID_KINDS, parse_kind_filter, parse_legacy_type_filter
 from kb_lib import (
@@ -1906,16 +1906,16 @@ def _ticket_result(raw: dict, code: str, query: str, *, scoped, fallback, histor
     elif passages:
         status_values = [passage["status_value"] for passage in passages if passage.get("status_value")]
         statuses = {" ".join(value.casefold().strip(".。").split()) for value in status_values}
-        state = "conflicted" if len(statuses) > 1 else "verified"
         rules = [passage["rule_value"] for passage in passages if passage.get("rule_value")]
-        text = (" | ".join([status_values[0], *rules]) if status_values else
-                " | ".join(passage["text"] for passage in passages))
+        state = "conflicted" if len(statuses) > 1 or len(rules) > 1 else "verified"
+        text = (" | ".join([status_values[0], *rules]) if status_values
+                else " | ".join(passage["text"] for passage in passages))
         apply_summary(item, {
-            "summary": text if state == "verified" else "",
+            "summary": text if state == "verified" else status_values[0] if len(statuses) == 1 else "",
             "summary_state": state, "evidence_passages": passages,
         }, limit=snippet_limit, historical=bool(history))
         if status_values and not rules and state == "verified" and kb_source_passages.asks_ticket_rule(query):
-            item["warning"] = "原文可证当时状态。业务规则缺少可归属的确认依据。"
+            item["warning"] = "状态有原文可核验。业务规则缺少可归属的确认依据。"
     elif history:
         item["summary_state"] = "unknown"
         item["warning"] = "已定位编号。无法依据截止时可知的来源确认当时状态。"
@@ -1962,14 +1962,11 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
         args = argparse.Namespace(**vars(args))
         args.query = chat[1] if link_only else topic
     period = getattr(args, "as_of", "")
-    if not period and not getattr(args, "no_domain", False) and any(
-            word in args.query for word in ("当时", "截至", "那天", "那一天")) and not any(
-            word in args.query for word in ("现在", "如今", "目前")):
-        dates = re.findall(r"(?<!\d)(\d{4})\s*[-年]\s*(\d{1,2})\s*[-月]\s*(\d{1,2})(?!\d)", args.query)
-        if len(dates) == 1:
-            year, month, day = map(int, dates[0])
-            period = f"{year:04d}-{month:02d}-{day:02d}"
-    history = History.parse(period, getattr(args, "known_at", ""), getattr(args, "effective_at", ""))
+    known = getattr(args, "known_at", "")
+    effective = getattr(args, "effective_at", "")
+    if not period and not (known and effective) and not getattr(args, "no_domain", False):
+        period = query_period(args.query)
+    history = History.parse(period, known, effective)
     as_of = history.effective_at if history else None
     evidence_cache: dict[str, dict[str, Any]] = {}
 
