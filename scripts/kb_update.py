@@ -359,8 +359,12 @@ def _main(argv: list[str]) -> int:
             needs_initial_snapshot = schema_version < 2 or "evidence_snapshots" not in entry
             summary_changed = (entry.get("summary_sources") != original_entry.get("summary_sources")
                                or entry.get("source_paths") != original_entry.get("source_paths"))
+            bindings = entry.get("summary_sources")
+            role_sources = isinstance(bindings, list) and any(isinstance(row, dict) and "role" in row for row in bindings)
+            role_refs_changed = role_sources and entry.get("evidence_refs") != original_entry.get("evidence_refs")
             bound_refresh = bool(entry.get("summary_sources")) and (
-                summary_changed or kb_evidence.verify_entry_evidence(entry, workspace)["state"] == "needs_recheck"
+                summary_changed or role_refs_changed
+                or kb_evidence.verify_entry_evidence(entry, workspace)["state"] == "needs_recheck"
             )
             if args.refresh_evidence or needs_initial_snapshot or bound_refresh:
                 entry["schema_version"] = 2
@@ -379,7 +383,7 @@ def _main(argv: list[str]) -> int:
                 entry,
                 workspace_dir=workspace,
                 require_fresh_snapshot=True,
-                verify_summary_sources=summary_changed,
+                verify_summary_sources=summary_changed or (role_sources and (bound_refresh or args.refresh_evidence)),
             )
             if quality_errors:
                 sys.stderr.write("Entry quality validation failed:\n")

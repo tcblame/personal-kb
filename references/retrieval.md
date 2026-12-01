@@ -207,3 +207,7 @@ A timestamp with an explicit UTC offset uses that offset. A date alone runs
 through the end of that day. For an ambiguous time or a comparison of two
 dates, use a separate query with an explicit `--as-of` for each instant.
 An explicit `--known-at` or `--effective-at` overrides its own clock.
+
+## Meeting statements and current rules
+
+Ask the ordinary question from the project directory. With a unique matching owner, a question can identify the topic without its ticket number. In a mixed question, inspect each entry in `role_states` separately. An `original_statement` with state `evidence_only` supplies the original lines. Preserve the speaker label, the words that mark a suggestion or a report, and the scope of the passage. A verified `current_rule` supplies the operative sentence and its version. A login or deployment check establishes only the observed test result. For a historical question use the indicated cutoff. A later decision or a transcript first retained after that cutoff may leave the corresponding role unknown.

@@ -263,6 +263,8 @@ def apply_summary(item: dict, summary: dict, *, limit: int, historical: bool = F
     item["summary"] = text if len(text) <= limit else text[:max(0, limit - 3)].rstrip() + "..."
     state = summary["summary_state"]
     item["summary_state"] = state
+    if "role_states" in summary:
+        item["role_states"] = summary["role_states"]
     passages = summary.get("evidence_passages", [])
     if passages:
         item["evidence_passages"] = passages
@@ -271,6 +273,10 @@ def apply_summary(item: dict, summary: dict, *, limit: int, historical: bool = F
         item.update(freshness_state="fresh", trust_tier="verified", warning="",
                     freshness_scope="historical_source" if historical else "source_passage",
                     applicability_state="historical_as_of" if historical else "current")
+    elif state == "evidence_only":
+        item.update(freshness_state="fresh", trust_tier="verified",
+                    freshness_scope="historical_source" if historical else "source_passage",
+                    applicability_state="evidence_only", warning="")
     elif state == "conflicted":
         item.update(freshness_state="needs_recheck", trust_tier="recheck", applicability_state="needs_review",
                     warning="同时适用的来源存在差异，请核对各原文后再采用。")
@@ -278,3 +284,5 @@ def apply_summary(item: dict, summary: dict, *, limit: int, historical: bool = F
         item.update(freshness_state="needs_recheck", trust_tier="recheck",
                     applicability_state="historical_unknown" if historical else "needs_review",
                     warning="缺少足以核实条件的原文。")
+    if summary.get("warning"):
+        item["warning"] = summary["warning"]

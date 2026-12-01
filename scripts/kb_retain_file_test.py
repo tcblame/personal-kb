@@ -15,7 +15,9 @@ import kb_test_guard
 
 _TEST_GUARD = kb_test_guard.activate(__file__) if __name__ == "__main__" else None
 
+import kb_evidence
 import kb_retain_file
+import kb_source_passages
 
 
 def call_main(argv: list[str]) -> tuple[int, str, str]:
@@ -221,6 +223,39 @@ def test_verify_detects_hash_mismatch() -> None:
         assert verified["assets"][0]["error"] == "sha256_mismatch"
 
 
+def test_evidence_reads_reject_a_retained_symlink_pointing_outside() -> None:
+    with tempfile.TemporaryDirectory() as temp_dir:
+        root = Path(temp_dir)
+        src = root / "transcript.txt"
+        src.write_text("Speaker 1: A retained excerpt.\n", encoding="utf-8")
+        with patch.dict(os.environ, {"PERSONAL_KB_ROOT": str(root / "personal-kb")}):
+            rc, out, err = call_main([
+                "retain", "--path", str(src), "--project-key", "study",
+                "--case-id", "conversation-260615", "--category", "conversation",
+            ])
+            assert rc == 0, err
+            asset = json.loads(out)
+            ref = {"type": "retained", "value": asset["asset_id"], "path": "conversation/transcript.txt"}
+            snapshot = kb_evidence._capture_retained_ref(ref)
+            assert snapshot["resolvable"] and snapshot["sha256"] == asset["sha256"]
+            entry = {"repo": "study", "evidence_refs": [ref], "evidence_snapshots": [snapshot]}
+            assert kb_source_passages._read_retained_source(entry, asset["asset_id"], None) is not None
+
+            stored = Path(asset["stored_path"])
+            stored.unlink()
+            stored.symlink_to(src)
+            original_open = Path.open
+
+            def check_open(path, *args, **kwargs):
+                assert path.resolve() != src.resolve(), "opened a file outside retained storage"
+                return original_open(path, *args, **kwargs)
+
+            with patch.object(Path, "open", check_open):
+                escaped = kb_evidence._capture_retained_ref(ref)
+                assert escaped["resolvable"] is False and "sha256" not in escaped
+                assert kb_source_passages._read_retained_source(entry, asset["asset_id"], None) is None
+
+
 def test_retain_preserves_large_sensitive_file_verbatim() -> None:
     with tempfile.TemporaryDirectory() as temp_dir:
         root = Path(temp_dir)
@@ -304,6 +339,7 @@ def main() -> int:
         test_existing_target_is_not_overwritten,
         test_list_show_path_and_verify_commands,
         test_verify_detects_hash_mismatch,
+        test_evidence_reads_reject_a_retained_symlink_pointing_outside,
         test_retain_preserves_large_sensitive_file_verbatim,
         test_reference_accepts_locator_and_rejects_pasted_secret,
         test_env_and_private_key_files_are_retained_verbatim,

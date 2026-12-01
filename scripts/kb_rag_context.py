@@ -1857,13 +1857,44 @@ def _ticket_owners(query: str) -> tuple[str, list[dict]]:
     return "", []
 
 
-def _ticket_result(raw: dict, code: str, query: str, *, scoped, fallback, history,
-                   verification: dict, synonyms: dict, snippet_limit: int, semantic=None) -> dict | None:
+_ORIGINAL_STATEMENT_INTENT = re.compile(
+    r"原会上|原(?:始)?会议|原话|原句"
+    r"|(?:谁|哪位)(?:在(?:原)?会上|当时|最早|最初|明确|先|拍板)?(?:说|提(?:出|过|到)|发言)"
+    r"|(?:会上|会议|录音|转写)[^。？！?!]{0,28}(?:的是谁|是哪位|亲口)"
+    r"|(?:需求(?:方|那边)|(?:原)?会议(?:上)?|当初|最初)[^。？！?!]{0,14}"
+    r"(?:怎么说|怎么提|如何表述|有没有提|有提过)"
+    r"|(?:会议|需求|讲话|发言|提议|原始).{0,6}原文"
+    r"|原文(?:到底)?(?:是什么|是哪(?:一|几)句)"
+    r"|原文(?:里|中).{0,14}(?:说|提|表述)"
+    r"|\b(?:who (?:originally )?(?:said|proposed)|"
+    r"(?:original|initial) (?:statement|wording|quote|meeting)|verbatim quote)\b",
+    re.IGNORECASE,
+)
+_CURRENT_RULE_INTENT = re.compile(
+    r"(?:现行|当前|现在|目前|后来|最终)的?[^。！？?!,，；;]{0,12}(?:规则|规定|口径|办法)"
+    r"|(?:现在|目前|当下|今天|当时|那时|后来|最终|截至[^。！？?!]{0,28})[^。！？?!]{0,20}"
+    r"(?:怎么(?:定|决定|分配|分|执行|算|安排|办)|如何(?:规定|分配|执行|安排)|是否(?:还)?按|按(?:什么|哪[种个])(?:单位|办法|规则)?)"
+    r"|(?:现在|当前|目前|当下|今天)[^。！？?!]{0,25}(?:按|依照)[^。！？?!]{1,30}[吗么]"
+    r"|\b(?:(?:current|applicable|final) (?:rule|policy)|what was (?:later|finally) decided)\b",
+    re.IGNORECASE,
+)
+
+
+def _requested_evidence_roles(query: str) -> tuple[str, ...]:
+    return tuple(role for role, pattern in (
+        ("original_statement", _ORIGINAL_STATEMENT_INTENT),
+        ("current_rule", _CURRENT_RULE_INTENT),
+    ) if pattern.search(query))
+
+
+def _owner_checks(raw: dict, scoped, history, verify, *, role_query: bool = False) -> dict | None:
     domain = raw.get("domain") or {}
-    if scoped and scoped.state == "ambiguous":
+    if (scoped and scoped.state == "ambiguous") or (role_query and domain and not scoped):
         return None
-    checks = {"owner": verification["state"]}
+    checks = {}
     if domain and scoped:
+        if kb_domain.domain_errors(raw):
+            return None
         project = scoped.projects.get(domain["project_id"])
         if (not project or (scoped.matches and domain["project_id"] not in scoped.matches)
                 or domain["entity_id"] not in scoped.entities or not scoped.active(raw)):
@@ -1872,28 +1903,61 @@ def _ticket_result(raw: dict, code: str, query: str, *, scoped, fallback, histor
         scoped.check_history(domain["entity_id"])
         if domain["entity_id"] in scoped.replaced or domain["entity_id"] in scoped.uncertain_replacements:
             return None
-    elif not history and _is_noncurrent(raw):
+    elif (not history or role_query) and _is_noncurrent(raw):
         return None
     elif scoped and scoped.matches:
         project = scoped.projects.get(scoped.matches[0])
         if project and project["repo"] != raw["repo"]:
             return None
-    if not history and set(checks.values()) - {"fresh", "needs_recheck", "legacy_unverified", "not_snapshotted"}:
+    checks["owner"] = verify(raw)["state"]
+    # A role's own source is checked independently. The owner's aggregate
+    # freshness can reflect a missing quote or an unrelated source change.
+    authority_checks = {name: state for name, state in checks.items() if name != "owner" or not role_query}
+    if not history and set(authority_checks.values()) - {"fresh", "needs_recheck", "legacy_unverified", "not_snapshotted"}:
         return None
-    display_code = next((str(alias) for alias in raw.get("aliases", []) if str(alias).casefold() == code), code.upper())
+    return checks
+
+
+def _source_owner_result(raw: dict, code: str, query: str, *, checks: dict, fallback, history,
+                         synonyms: dict, snippet_limit: int, semantic=None, roles: tuple[str, ...] = (),
+                         inferred_ticket: str = "") -> dict:
+    domain = raw.get("domain") or {}
+    identity = domain.get("entity_id") or raw["id"]
+    display_name = next((str(alias) for alias in raw.get("aliases", []) if str(alias).casefold() == code),
+                        code.upper()) if code else identity
     item = {
-        "entry_id": raw["id"], "kind": raw["kind"], "title": display_code,
+        "entry_id": raw["id"], "kind": raw["kind"], "title": display_name,
         "repo": raw["repo"], "branch": raw["branch"], "summary": "",
         "applicability_state": "locate_only", "freshness_state": "needs_recheck",
         "trust_tier": "recheck", "freshness_scope": "local_head",
         "locator_evidence": checks, "confidence": 1.0, "retrieval_score": 1.0,
-        "why_matched": "Unique owner of the identifier in the requested repository and branch",
-        "warning": "已定位编号。缺少足以回答该问题的原文。",
+        "why_matched": ("Unique owner of the identifier in the requested repository and branch" if code
+                        else "Source bound to the requested topic in the repository and branch"),
+        "warning": "已定位编号。缺少足以回答该问题的原文。" if code else "已定位条目。缺少足以回答该问题的原文。",
     }
     if domain:
         item["domain"] = {key: domain[key] for key in ("entity_id", "entity_type", "project_id")}
     if not history:
         item["record_rev"] = raw.get("record_rev") or kb_evidence.canonical_entry_revision(raw)
+    else:
+        item["as_of"] = history.effective_at.isoformat()
+        item.pop("locator_evidence")
+    if roles:
+        known_at = history.known_at if history else None
+        effective_at = history.effective_at if history else None
+        role_evidence = kb_source_passages.resolve_role_evidence(
+            raw, query, roles, synonyms, known=known_at, effective=effective_at,
+        )
+        if role_evidence is None and roles == ("current_rule",):
+            role_evidence = kb_source_passages.resolve_legacy_current_rule(
+                raw, query, synonyms, code=code or inferred_ticket, known=known_at, effective=effective_at,
+            )
+        if role_evidence is None:
+            item.update(summary_state="unknown", role_states=dict.fromkeys(roles, "unknown"),
+                        warning="已定位条目。缺少可核验且能支持所问归属或规则的原文。")
+        else:
+            apply_summary(item, role_evidence, limit=snippet_limit, historical=bool(history))
+        return item
     cutoff = min(history.known_at, history.effective_at) if history else None
     bound = kb_source_passages.resolve_summary(
         raw, synonyms, known=history.known_at if history else None,
@@ -1931,9 +1995,6 @@ def _ticket_result(raw: dict, code: str, query: str, *, scoped, fallback, histor
             item["source_paths"] = paths[:3]
     if passages and passages[0].get("commit"):
         item["source_at_commit"] = {key: passages[0][key] for key in ("commit", "path")}
-    if history:
-        item["as_of"] = history.effective_at.isoformat()
-        item.pop("locator_evidence", None)
     return item
 
 
@@ -1961,6 +2022,8 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
         link_only = not re.search(r"\w", topic)
         args = argparse.Namespace(**vars(args))
         args.query = chat[1] if link_only else topic
+    evidence_roles = () if link_only else _requested_evidence_roles(args.query)
+    include_weak_lexical = args.include_weak and not evidence_roles
     period = getattr(args, "as_of", "")
     known = getattr(args, "known_at", "")
     effective = getattr(args, "effective_at", "")
@@ -2074,13 +2137,14 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
     required_tags = kb_search._parse_tags(args.tags)
     reference_repo = None
     reference_branch = args.branch
+    reference_bucket = None
     checkout_scope = False
     candidates: dict[str, dict[str, Any]] = {}
     rejected_count = 0
     rejected_nonactionable_count = 0
     query_group_payload: list[dict[str, str]] = []
 
-    if not args.no_session_briefs and not link_only and not history:
+    if not args.no_session_briefs and not link_only and not history and not evidence_roles:
         query_group_payload.append({"name": "recent-session", "query": args.query})
         with span("retrieve.session_briefs"):
             recent_briefs = kb_session_brief.search_recent_briefs(
@@ -2160,6 +2224,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
         if reference_repo is None and not args.global_search and ctx is not None:
             reference_repo = ctx.repo_name
             reference_branch = args.branch or ctx.branch
+            reference_bucket = ctx.kb_path
             checkout_scope = getattr(ctx, "routing_source", "") == "current_repo"
         search_batches.append(
             {
@@ -2220,13 +2285,70 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
                 lookup_repo, lookup_branch = project_context.scope["repo_id"], project_context.scope["branch"]
             owners = [entry for entry in ticket_owners
                       if entry.get("repo") == lookup_repo and entry.get("branch") == lookup_branch]
+            fallback = locator
+            locator = None
             if len(owners) == 1 and lookup_repo and lookup_branch and matches_filters(owners[0]):
                 raw = owners[0]
-                locator = _ticket_result(raw, ticket_code, args.query, scoped=project_context,
-                                         fallback=locator, history=history, verification=verify_once(raw),
-                                         synonyms=synonyms, snippet_limit=max(80, args.max_snippet_chars), semantic=semantic)
-            else:
-                locator = None
+                checks = _owner_checks(raw, project_context, history, verify_once, role_query=bool(evidence_roles))
+                if checks is not None:
+                    locator = _source_owner_result(
+                        raw, ticket_code, args.query, checks=checks, fallback=fallback, history=history,
+                        synonyms=synonyms, snippet_limit=max(80, args.max_snippet_chars),
+                        semantic=semantic, roles=evidence_roles,
+                    )
+
+    role_topic_handled = False
+    role_scope_available = False
+    if evidence_roles and not ticket_handled:
+        locator = None
+        routes = routing.get("candidates", [])
+        named_checkout = checkout_scope and len(routes) == 1 and routes[0].get("repo") == reference_repo
+        # A different ticket must not inherit the matched topic's evidence.
+        role_scope_available = (reference_bucket is not None and reference_repo and reference_branch
+                                and args.search_in in ("kb", "all")
+                                and (explicit_repo or named_checkout or routing.get("state") != "clarify")
+                                and not kb_source_passages.ticket_codes(args.query))
+        if role_scope_available:
+            owners = []
+            legacy = []
+            local_records = [raw for raw in read_jsonl(reference_bucket)
+                             if raw.get("id") and not raw.get("_deleted") and not raw.get("_archived")
+                             and raw.get("repo") == reference_repo and raw.get("branch") == reference_branch]
+            for raw in local_records:
+                if not matches_filters(raw):
+                    continue
+                if not kb_source_passages.role_topic_matches(raw, args.query, evidence_roles, synonyms):
+                    if evidence_roles == ("current_rule",) and len(legacy) < search_limit:
+                        ticket = kb_source_passages.legacy_rule_ticket_code(raw, args.query, synonyms)
+                        if ticket or kb_source_passages.legacy_rule_topic_matches(raw, args.query, synonyms):
+                            legacy.append((raw, ticket))
+                    continue
+                role_topic_handled = True
+                checks = _owner_checks(raw, project_context, history, verify_once, role_query=True)
+                if checks is not None:
+                    owners.append((raw, checks))
+                    if len(owners) > 1:
+                        break
+            if len(owners) == 1:
+                raw, checks = owners[0]
+                locator = _source_owner_result(
+                    raw, "", args.query, checks=checks, fallback=None, history=history, synonyms=synonyms,
+                    snippet_limit=max(80, args.max_snippet_chars), roles=evidence_roles,
+                )
+            if not role_topic_handled:
+                for raw, ticket in legacy:
+                    checks = _owner_checks(raw, project_context, history, verify_once, role_query=True)
+                    if checks is None:
+                        continue
+                    if ticket and any(other is not raw and kb_source_passages.owner_has_code(other, ticket)
+                                      for other in local_records):
+                        ticket = ""
+                    item = _source_owner_result(
+                        raw, "", args.query, checks=checks, fallback=None, history=history, synonyms=synonyms,
+                        snippet_limit=max(80, args.max_snippet_chars), roles=evidence_roles, inferred_ticket=ticket,
+                    )
+                    if item.get("evidence_passages"):
+                        candidates[raw["id"]] = item
 
     def format_entry(raw: dict) -> dict:
         if project_context and project_context.same_project(raw):
@@ -2296,6 +2418,8 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
     @timed("retrieve.collect")
     def collect_batch(batch: dict[str, Any]) -> None:
         nonlocal rejected_count, rejected_nonactionable_count
+        if evidence_roles and not role_scope_available:
+            return
         plan_index = int(batch["plan_index"])
         plan = batch["plan"]
         actual_query = str(batch["query"] or "")
@@ -2308,15 +2432,15 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
                 args.query, "映射", "路径", "目录", "位置", "在哪", "mapping", "locator", "location",
             )
             named_subtopic = _named_subtopic(raw, concrete_query_terms, reference_repo, reference_branch)
-            if not args.include_weak and not named_subtopic and not _topical_candidate(raw, concrete_query_terms, allow_paths=locator_query):
+            if not include_weak_lexical and not named_subtopic and not _topical_candidate(raw, concrete_query_terms, allow_paths=locator_query):
                 count("retrieve.rejected_task_topic")
                 rejected_count += 1
                 continue
-            if not args.include_weak and not named_subtopic and not locator_query and not _guidance_has_task_topic(raw, concrete_query_terms):
+            if not include_weak_lexical and not named_subtopic and not locator_query and not _guidance_has_task_topic(raw, concrete_query_terms):
                 count("retrieve.rejected_guidance_topic")
                 rejected_count += 1
                 continue
-            if not args.include_weak and not _subject_compatible(raw, args.query, subjects, subject_topics):
+            if not include_weak_lexical and not _subject_compatible(raw, args.query, subjects, subject_topics):
                 count("retrieve.rejected_subject")
                 rejected_count += 1
                 continue
@@ -2339,12 +2463,12 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
                 should_expand=batch_expanded,
             )
             anchor_matches = _matched_anchor_terms(raw, effective_anchor_terms, MAP_ANCHOR_FIELDS)
-            if effective_anchor_terms and not args.include_weak and not anchor_matches:
+            if effective_anchor_terms and not include_weak_lexical and not anchor_matches:
                 rejected_count += 1
                 continue
             if (
                 fault_query
-                and not args.include_weak
+                and not include_weak_lexical
                 and len(concrete_query_terms) >= 2
                 and len(anchor_matches) < 2
             ):
@@ -2368,7 +2492,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
             usable, quality_score, _quality_reason = _match_quality(
                 raw,
                 terms=quality_terms,
-                include_weak=args.include_weak,
+                include_weak=include_weak_lexical,
             )
             if not usable:
                 rejected_count += 1
@@ -2376,6 +2500,19 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
 
             if project_context and not project_context.eligible(raw, include_noncurrent=args.include_noncurrent):
                 rejected_count += 1
+                continue
+            if evidence_roles:
+                # Ordinary search still locates an independently matched
+                # legacy owner, without presenting its notes as role evidence.
+                if (raw.get("source") != "kb" or raw.get("repo") != reference_repo
+                        or raw.get("branch") != reference_branch):
+                    continue
+                checks = _owner_checks(raw, project_context, history, verify_once, role_query=True)
+                if checks is not None and raw["id"] not in candidates:
+                    candidates[raw["id"]] = _source_owner_result(
+                        raw, "", args.query, checks=checks, fallback=None, history=history, synonyms=synonyms,
+                        snippet_limit=max(80, args.max_snippet_chars), roles=evidence_roles,
+                    )
                 continue
             formatted = format_entry(raw)
 
@@ -2470,12 +2607,12 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
                 item["_score"] = round(score, 4)
                 candidates[entry_id] = item
 
-    if locator or ticket_handled:
+    if locator or ticket_handled or role_topic_handled:
         # This answer locates one object. Neither session briefs nor neighbours
         # of the changed evidence supply verified claims about that object.
         candidates.clear()
         owner = project_context.entities.get(locator.get("domain", {}).get("entity_id")) if locator and project_context else None
-        if locator and (ticket_handled or (owner and matches_filters(owner))):
+        if locator and (ticket_handled or role_topic_handled or (owner and matches_filters(owner))):
             candidates[locator["entry_id"]] = locator
     else:
         for batch in search_batches:
@@ -2519,7 +2656,8 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
     }
 
     expansion_variants: list[dict[str, Any]] = []
-    if expand_requested and not locator and not ticket_handled and not history and len(raw_strong_ids) < 2:
+    if (expand_requested and not locator and not ticket_handled and not role_topic_handled
+            and (not evidence_roles or role_scope_available) and not history and len(raw_strong_ids) < 2):
         # At most four variants per planner query, each retaining at least one
         # original concrete anchor.  The original query itself was searched
         # above and is not repeated here.
@@ -2569,7 +2707,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
                     {"plan": plan.name, "query": variant}
                 )
 
-    if project_context and not locator and not ticket_handled and not (history and args.search_in == "summary"):
+    if project_context and not locator and not ticket_handled and not evidence_roles and not (history and args.search_in == "summary"):
         with span("retrieve.domain_related"):
             related = [] if link_only else project_context.related(
                 set(candidates), limit=min(32, max(0, search_limit)), include_noncurrent=args.include_noncurrent)
@@ -2629,6 +2767,9 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
             item["retrieval_score"] = item["confidence"] = 0.8
             candidates[entry_id] = item
 
+    if evidence_roles and len(candidates) > 1:
+        candidates = {entry_id: item for entry_id, item in candidates.items()
+                      if evidence_roles == ("current_rule",) and item.get("evidence_passages")}
     _prefer_learned_alias_to_repo_name(candidates, learned_alias_owners)
     if project_context and not args.global_search:
         project_context.prefer_local_versions(candidates)
@@ -2736,7 +2877,7 @@ def _brief_result(payload: dict[str, Any]) -> dict[str, Any]:
             "entry_id", "kind", "title", "summary", "repo", "branch", "freshness_state",
             "freshness_scope", "trust_tier", "applicability_state", "warning", "domain", "superseded_in_scope_by",
             "evidence_refs", "as_of", "related_via", "decision_history", "record_rev", "locator_evidence", "source_at_commit", "target_branch", "workspace_dir",
-            "summary_state", "evidence_passages",
+            "summary_state", "evidence_passages", "role_states",
         ) if hit.get(key)}
         sources = hit.get("source_paths") or hit.get("key_files") or []
         if sources:
@@ -2833,13 +2974,19 @@ def _print_markdown(payload: dict[str, Any]) -> None:
             sys.stdout.write(f"  applicability={item['applicability_state']} target_branch={item['target_branch']}\n")
         if item.get("summary"):
             sys.stdout.write(f"  note: {item.get('summary')}\n")
+        if item.get("role_states"):
+            states = ", ".join(f"{role}={state}" for role, state in item["role_states"].items())
+            sys.stdout.write(f"  roles: {states}\n")
         sources = item.get("source_paths") or item.get("key_files") or []
         if sources:
             sys.stdout.write(f"  sources: {', '.join(sources)}\n")
         for passage in item.get("evidence_passages", []):
             version = " @" + passage["commit"] if passage.get("commit") else ""
-            sys.stdout.write(f"  evidence {passage['path']}:{passage['line_start']}-{passage['line_end']}{version}\n")
-            sys.stdout.write(passage["text"] + "\n")
+            if passage.get("asset_id"):
+                version = f" @{passage['asset_id']} {passage['version']}"
+            role = f" [{passage['role']}]" if passage.get("role") else ""
+            sys.stdout.write(f"  evidence{role} {passage['path']}:{passage['line_start']}-{passage['line_end']}{version}\n")
+            sys.stdout.write((passage.get("quote") or passage["text"]) + "\n")
         if item.get("warning"):
             sys.stdout.write(f"  warning: {item.get('warning')}\n")
 

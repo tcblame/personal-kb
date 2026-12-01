@@ -82,3 +82,18 @@ PY
 ```
 
 Prefer update over duplicate add. Use `--expected-rev` for optimistic concurrency. Refresh evidence only after reviewing current files. When replacing a decision, mark the old record `superseded` and link its replacement and reason.
+
+## Link an original statement and a later decision
+
+When the same question repeatedly confuses a meeting statement with an adopted rule, register the two sources on the existing owner. A known original can also be opened directly. The example assumes the owner already lists `policy.md` in `source_paths` and has a typed retained reference to the authorized transcript.
+
+```json
+{
+  "summary_sources": [
+    {"role": "original_statement", "claim": "crate labels", "asset_id": "asset_260816_004", "line_start": 3, "line_end": 5},
+    {"role": "current_rule", "claim": "crate labels", "source_path": "policy.md", "anchor": "Signed crate labels", "known_at": "2026-08-16"}
+  ]
+}
+```
+
+Use the original inclusive line range and a unique Git anchor. Keep the question's vocabulary in `claim`. Retained evidence must be active and linked to this project and owner. Review the original when adding a binding. Each read checks the registered evidence. Routine deliveries can continue to use their existing ledger locator.

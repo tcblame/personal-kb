@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -175,24 +176,42 @@ def _retained_manifest_row(asset_id: str) -> dict[str, Any] | None:
     return None
 
 
+def _retained_file_path(row: dict[str, Any]) -> Path | None:
+    """Resolve an active local asset without following paths outside retained storage."""
+    from kb_lib import retained_files_dir
+
+    stored_path = row.get("stored_path")
+    if row.get("status") != "active" or not isinstance(stored_path, str) or not stored_path.strip():
+        return None
+    try:
+        stored = Path(stored_path)
+        if not stored.is_absolute():
+            return None
+        root = retained_files_dir().resolve(strict=True)
+        path = stored.resolve(strict=True)
+        if path.is_relative_to(root) and stat.S_ISREG(path.stat().st_mode):
+            return path
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
 def _capture_retained_ref(ref: dict[str, Any]) -> dict[str, Any]:
     asset_id = str(ref.get("value") or "").strip()
     row = _retained_manifest_row(asset_id)
     if row is None:
         return {"type": "retained", "asset_id": asset_id, "resolvable": False}
     status = str(row.get("status") or "active").strip()
-    stored_path = str(row.get("stored_path") or "").strip()
-    if stored_path:
-        path = Path(stored_path).expanduser()
-        if not path.is_file():
-            return {"type": "retained", "asset_id": asset_id, "status": status, "resolvable": False}
-        return {
-            "type": "retained",
-            "asset_id": asset_id,
-            "status": status,
-            "sha256": _sha256_file(path),
-            "resolvable": status == "active",
-        }
+    if row.get("stored_path"):
+        snapshot = {"type": "retained", "asset_id": asset_id, "status": status, "resolvable": False}
+        path = _retained_file_path(row)
+        if path is None:
+            return snapshot
+        try:
+            sha256 = _sha256_file(path)
+        except (OSError, ValueError):
+            return snapshot
+        return {**snapshot, "sha256": sha256, "resolvable": True}
     locator = str(row.get("locator") or "").strip()
     return {
         "type": "retained_reference",

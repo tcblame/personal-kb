@@ -84,6 +84,7 @@ PUBLIC_TESTS = {
     "kb_release_test.py",
     "kb_domain_test.py",
     "kb_source_history_test.py",
+    "kb_role_evidence_test.py",
     "kb_closeout_contract_test.py",
     "kb_monthly_regression_test.py",
     "kb_optimization_test.py",

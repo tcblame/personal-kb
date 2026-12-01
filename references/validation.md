@@ -17,6 +17,7 @@ python3 <skill-root>/scripts/kb_session_review_test.py
 python3 <skill-root>/scripts/kb_rag_context_test.py
 python3 <skill-root>/scripts/kb_retrieval_reliability_test.py
 python3 <skill-root>/scripts/kb_source_history_test.py
+python3 <skill-root>/scripts/kb_role_evidence_test.py
 python3 <skill-root>/scripts/kb_stats_test.py
 python3 <skill-root>/scripts/kb_audit_runtime_value_test.py
 python3 <skill-root>/scripts/kb_audit_codex_sessions_test.py
