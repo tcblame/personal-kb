@@ -2044,6 +2044,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
 
     synonyms = load_synonyms()
     explicit_repo = args.repo
+    scoped_action = bool(args.action and explicit_repo and args.branch and not args.global_search)
     graph = None
     routing = {}
     if not getattr(args, "no_domain", False):
@@ -2055,6 +2056,13 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
                     files=getattr(args, "current_file", ()), verify=verify_once, synonyms=synonyms,
                     scope={"repo_id": explicit_repo, "branch": args.branch, "environment": args.environment},
                 )
+            if scoped_action and routing.get("state") == "clarify":
+                choices = routing["candidates"]
+                if (len(choices) == 1 and choices[0]["repo"] == explicit_repo
+                        and not (choices[0].get("entity_id") or choices[0].get("needs_recheck"))):
+                    # The action's repo was already selected. Keep unresolved
+                    # component choices and any evidence warning visible.
+                    routing = {}
             if routing.get("state") == "use" and not (args.global_search or explicit_repo):
                 selected = routing["candidates"][0]
                 # Route only this read. A repository choice is not a graph edge

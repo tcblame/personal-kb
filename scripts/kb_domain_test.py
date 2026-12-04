@@ -779,6 +779,39 @@ class DomainTests(unittest.TestCase):
         self.assertIn("KB_PROJECT_ROUTING", text)
         self.assertNotIn("project_routing", self.routed("raster_preview palette_table", "--no-domain", *options))
 
+    def test_action_uses_explicit_client_scope_without_clarifying_the_artifact_project(self):
+        workspace = self.base / "widget-app"
+        workspace.mkdir()
+        (workspace / "pyproject.toml").write_text("[project]\n")
+        os.chdir(workspace)
+        client = self.row("renderer", "component", "pitfall", repo="viewer-desktop",
+                          title="Viewer Desktop inline preview renderer mount")
+        client.pop("domain")
+        client["trigger_terms"] = ["inline preview", "renderer mount"]
+        client["record_rev"] = kb_evidence.canonical_entry_revision(client)
+        self.save(client)
+
+        task = "Deliver the widget app HTML preview"
+        action = "Deliver an inline preview in Viewer Desktop and verify the renderer mount"
+        unscoped = self.routed(task, "--action", action)
+        self.assertEqual(unscoped["project_routing"]["state"], "clarify")
+        self.assertEqual({c["repo"] for c in unscoped["project_routing"]["candidates"]},
+                         {"viewer-desktop", "widget-app"})
+
+        scope = ("--repo", "viewer-desktop", "--branch", "main")
+        scoped = self.routed(task, "--action", action, *scope, "--compact")
+        self.assertEqual(scoped["repo"], "viewer-desktop")
+        self.assertNotIn("project_routing", scoped)
+        hit, = scoped["items"]
+        self.assertEqual(hit["entry_id"], client["id"])
+        self.assertEqual(hit["applicability_state"], "current")
+        self.assertEqual(hit["source_paths"], client["source_paths"])
+
+        partial_scope = self.routed(task, "--action", action, *scope[:2])
+        self.assertEqual(partial_scope["project_routing"]["state"], "clarify")
+        focus = self.routed(task, "--focus", action, *scope)
+        self.assertEqual(focus["project_routing"]["state"], "clarify")
+
     def test_family_offers_only_linked_current_children(self):
         for key, name, state in (("north", "北线灯塔", "confirmed"), ("south", "南线灯塔", "confirmed"),
                                  ("old", "西线灯塔", "candidate")):
@@ -788,6 +821,9 @@ class DomainTests(unittest.TestCase):
         result = self.routed("灯塔系统要选哪个子项目？")["project_routing"]
         self.assertEqual(result["state"], "clarify")
         self.assertEqual({c["entity_id"] for c in result["candidates"]}, {"north", "south"})
+        scoped_action = self.routed("排查灯塔系统", "--action", "灯塔系统要选哪个子项目？",
+                                    "--repo", "backend", "--branch", "main")
+        self.assertEqual(scoped_action["project_routing"], result)
         member = self.routed("北线灯塔")["project_routing"]
         self.assertEqual((member["state"], member["candidates"][0]["entity_id"]), ("use", "north"))
         self.assertEqual(member["candidates"][0]["parent_label"], "灯塔系统")

@@ -23,6 +23,8 @@ Full JSON, brief JSON, and text output surface the same decision. `project_routi
 
 An explicit repository, branch or project ID keeps the caller's scope. `--as-of` uses the existing dated lookup. `--no-domain` selects the legacy lexical path. A `--global` lookup can return candidates while continuing to search globally.
 
+For a focused `--action` with both `--repo` and `--branch`, a clarification that only repeats the selected repository is omitted. This lets a call from an artifact's working directory use the verified receiving client's scope. Component choices, evidence warnings, and the usual eligibility checks still apply. An unscoped action keeps the normal project suggestions.
+
 ## Daily wrapper
 
 Run from the installed Skill directory or substitute its absolute path for `<skill-root>`:
