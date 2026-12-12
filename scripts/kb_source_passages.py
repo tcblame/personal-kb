@@ -379,6 +379,7 @@ def asks_ticket_rule(query: str) -> bool:
 
 def _confirmed_ticket_rules(sources: list[tuple[Source, list[str]]], states: list[Candidate],
                             terms: set[str], code: str, cutoff: datetime | None, *,
+                            siblings: frozenset[str] = frozenset(),
                             rule_query: str = "", synonyms: dict | None = None,
                             owner_topic_terms: frozenset[str] = frozenset()) -> list[dict]:
     candidates = []
@@ -411,7 +412,7 @@ def _confirmed_ticket_rules(sources: list[tuple[Source, list[str]]], states: lis
             body = "\n".join(lines[first:last])
             context = f"{head}\n{body}"
             codes = ticket_codes(context)
-            if any(value != code and same_family(value, code) for value in codes):
+            if codes & siblings or any(value != code and same_family(value, code) for value in codes):
                 continue
             if (not body or body.lstrip().startswith("|") or len(body) > 1800 or LABELLED_TICKET.match(body)
                     or ARCHIVE_HEADING.search(head) or UNSET_RULE.search(head) or sensitive_findings([head, body])
@@ -548,15 +549,19 @@ def _semantic_winner(candidates: list[Candidate], *, billing: bool = False) -> C
 
 def find_passages(entry: dict, query: str, synonyms: dict, *, code: str = "", cutoff: datetime | None = None,
                   require_snapshot: bool = False, semantic: LocalSemantic | None = None,
-                  rule_only: bool = False) -> list[dict]:
-    residual = TICKET.sub(lambda match: " " if same_family(match.group().casefold(), code) else match.group(), query)
+                  rule_only: bool = False, exact_child: bool = False,
+                  siblings: frozenset[str] = frozenset(), topic: str = "") -> list[dict]:
+    def ticket(value: str) -> bool:
+        return value in siblings or same_family(value, code)
+
+    residual = TICKET.sub(lambda match: " " if ticket(match.group().casefold()) else match.group(), query)
     terms = _query_terms(residual, synonyms)
-    terms -= {value for value in ticket_codes(query) if same_family(value, code)}
+    terms -= {value for value in ticket_codes(query) if ticket(value)}
     active_intents = [feature for asked, feature in EVIDENCE_INTENTS if asked.search(query)]
     compound_state = bool(code and asks_ticket_rule(residual))
     ask_state = bool(code and (cutoff is not None or not active_intents) and TICKET_STATE.search(residual))
     ask_state = ask_state or compound_state or bool(code and (rule_only or cutoff is not None and not terms))
-    if not terms and not ask_state:
+    if not terms and not ask_state and not exact_child:
         return []
     registered = {snap.get("source_path") for snap in (entry.get("evidence_snapshots") or [])
                   if isinstance(snap, dict) and snap.get("type") in {"git_file", "file"}}
@@ -570,22 +575,28 @@ def find_passages(entry: dict, query: str, synonyms: dict, *, code: str = "", cu
             sources.append((source, source.text.splitlines()))
     matches = []
     frequency: dict[str, int] = {}
-    focus = _focus(residual, synonyms)
+    focus = {topic} if topic else _focus(residual, synonyms)
     requested = _requested_measures(residual)
     billing = bool(code and not requested and BILLING_SUBJECT.search(residual))
     for source, lines in sources:
         # A document declaring one identifier can contain unnumbered paragraphs.
-        first_codes = {value for line in lines[:12] for value in ticket_codes(line) if same_family(value, code)}
+        first_codes = {value for line in lines[:12] for value in ticket_codes(line) if ticket(value)}
         document_owner = code in first_codes and not (first_codes - {code})
+        if document_owner and siblings and siblings.intersection(ticket_codes(source.text)):
+            document_owner = False
         blocks = _code_blocks(lines) if Path(source.path).suffix.lower() in {".py", ".pyi"} else _blocks(lines)
         for first, last, headings in blocks:
             body = "\n".join(lines[first:last])
             head = " ".join(part[1] for part in headings)
-            body_codes = {value for value in ticket_codes(body) if same_family(value, code)}
-            headed_codes = {value for value in ticket_codes(head) if same_family(value, code)}
+            body_codes = {value for value in ticket_codes(body) if ticket(value)}
+            headed_codes = {value for value in ticket_codes(head) if ticket(value)}
             if (body_codes - {code}) or (headed_codes - {code}):
                 continue
             direct = code in body_codes or code in headed_codes
+            if exact_child and (not direct or ARCHIVE_HEADING.search(head)):
+                continue
+            if topic and topic not in re.sub(r"\s+", "", (head + " " + body).casefold()):
+                continue
             if code and not direct and not document_owner:
                 continue
             if len(body) > 1800 or not re.search(r"[\w\u3400-\u9fff]", body):
@@ -601,9 +612,11 @@ def find_passages(entry: dict, query: str, synonyms: dict, *, code: str = "", cu
                 continue
             status = status or ""
             body_hits, heading_hits = _matched_terms(body, terms), _matched_terms(head, terms)
+            if topic and topic in re.sub(r"\s+", "", body.casefold()):
+                body_hits.add(topic)
             for term in body_hits | heading_hits:
                 frequency[term] = frequency.get(term, 0) + 1
-            if not body_hits and not status and semantic is None:
+            if not body_hits and not status and semantic is None and not exact_child:
                 continue
             affinity = sum(1 for feature in active_intents if feature.search(head) or feature.search(body))
             matches.append(Candidate(source, lines, first, last, headings, body_hits,
@@ -632,7 +645,7 @@ def find_passages(entry: dict, query: str, synonyms: dict, *, code: str = "", cu
     supported = []
     for item in states or matches:
         topical = not focus or bool(focus & (item.body_hits | item.heading_hits)) or item.affinity >= 2
-        if item.status or topical and item.lexical:
+        if item.status or topical and item.lexical or (exact_child and item.direct and (item.lexical or not terms)):
             supported.append(item)
     # Only a well separated semantic winner with an answer-shaped excerpt can
     # supply a paraphrase that lexical matching did not independently establish.
@@ -659,7 +672,7 @@ def find_passages(entry: dict, query: str, synonyms: dict, *, code: str = "", cu
         if len(output) >= 4:
             break
     if compound_state and states and len({item.status for item in states}) == 1:
-        output.extend(_confirmed_ticket_rules(sources, states, terms, code, cutoff))
+        output.extend(_confirmed_ticket_rules(sources, states, terms, code, cutoff, siblings=siblings))
     return output
 
 

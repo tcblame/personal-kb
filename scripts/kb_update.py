@@ -184,6 +184,7 @@ def _main(argv: list[str]) -> int:
     up.add_argument("--tags", default=None, help="Replace tags (comma-separated)")
     up.add_argument("--observation-file", help="Append evidenced dated facts from a JSON object or array")
     up.add_argument("--expected-rev", default="", help="Reject the update unless the current record_rev matches")
+    up.add_argument("--strict-scope", action="store_true", help="Require one matching entry in scope and preserve its verified evidence")
     up.add_argument("--refresh-evidence", action="store_true", help="Recapture evidence snapshots after reviewing current files")
     up.add_argument("--repo", default="", help="Override repo bucket")
     up.add_argument("--branch", default="", help="Override branch bucket")
@@ -231,7 +232,12 @@ def _main(argv: list[str]) -> int:
             sys.stdout.write(f"{eid}  {ts}  {title}\n")
         return 0
 
-    located_ctx = _locate_entry_context(ctx, args.entry_id)
+    strict_scope = getattr(args, "strict_scope", False)
+    if strict_scope and not (repo_override and branch_override):
+        parser.error("--strict-scope requires --repo and --branch")
+    if strict_scope and args.refresh_evidence:
+        parser.error("--strict-scope cannot refresh evidence")
+    located_ctx = ctx if strict_scope else _locate_entry_context(ctx, args.entry_id)
     if located_ctx is None:
         sys.stderr.write(f"Entry not found: {args.entry_id}\n")
         return 2
@@ -247,9 +253,19 @@ def _main(argv: list[str]) -> int:
 
         if args.action == "update":
             entry = entries[idx]
+            if strict_scope and (
+                entry.get("repo") != ctx.repo_name or entry.get("branch") != ctx.branch
+                or entry.get("_deleted") or entry.get("_archived")
+                or sum(row.get("id") == args.entry_id for row in entries if not row.get("_deleted")) != 1
+            ):
+                sys.stderr.write("Expected one active entry in the requested scope\n")
+                return 6
             expected_rev = args.expected_rev.strip()
             current_rev = _current_record_rev(entry)
-            if expected_rev and expected_rev != current_rev:
+            if expected_rev and (
+                expected_rev != current_rev
+                or (strict_scope and current_rev != kb_evidence.canonical_entry_revision(entry))
+            ):
                 sys.stderr.write(
                     f"record_rev mismatch for {args.entry_id}: expected={expected_rev} current={current_rev}\n"
                 )
@@ -319,6 +335,10 @@ def _main(argv: list[str]) -> int:
                 "id", "ts", "repo", "branch", "branch_dir", "workspace_dir",
                 "used_count", "last_used_ts", "schema_version", "record_rev", "evidence_snapshots",
             }
+            if strict_scope:
+                immutable_fields.update({
+                    "source_paths", "summary_sources", "evidence_refs", "verification_scope", "verified_at",
+                })
             changed_immutable = sorted(
                 field for field in immutable_fields
                 if entry.get(field) != original_entry.get(field)
@@ -362,11 +382,13 @@ def _main(argv: list[str]) -> int:
             bindings = entry.get("summary_sources")
             role_sources = isinstance(bindings, list) and any(isinstance(row, dict) and "role" in row for row in bindings)
             role_refs_changed = role_sources and entry.get("evidence_refs") != original_entry.get("evidence_refs")
-            bound_refresh = bool(entry.get("summary_sources")) and (
+            bound_refresh = not strict_scope and bool(bindings) and (
                 summary_changed or role_refs_changed
                 or kb_evidence.verify_entry_evidence(entry, workspace)["state"] == "needs_recheck"
             )
-            if args.refresh_evidence or needs_initial_snapshot or bound_refresh:
+            # A recall trial authorizes the original snapshot. Revalidate it
+            # under the bucket lock before publication, without recapturing it.
+            if not strict_scope and (args.refresh_evidence or needs_initial_snapshot or bound_refresh):
                 entry["schema_version"] = 2
                 entry["evidence_snapshots"] = kb_evidence.capture_evidence_snapshots(entry, workspace)
                 verification = kb_evidence.verify_entry_evidence(entry, workspace)

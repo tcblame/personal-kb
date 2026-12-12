@@ -8,6 +8,7 @@ import io
 import json
 import re
 import sys
+import unicodedata
 import uuid
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ import kb_update
 import kb_session_brief
 import kb_adoption
 import kb_evidence
-from kb_lib import append_jsonl, find_entry, kb_base_dir, now_iso, read_jsonl, resolve_context, runtime_file
+from kb_lib import append_jsonl, bucket_lock, find_entry, kb_base_dir, now_iso, read_jsonl, resolve_context, runtime_file
 from kb_runtime import attach_runtime_scope, runtime_session_id
 from kb_timing import span, timed
 
@@ -36,6 +37,10 @@ MISS_REASONS = {
 MEMORY_REVIEW_STATES = {
     "not_reusable", "already_recorded", "pending_verification", "blocked_by_instruction",
     "rejected_evidence", "written", "updated",
+}
+RECALL_CORRECTION_FIELDS = {
+    "authorized", "entry_id", "retrieval_id", "expected_rev", "evidence", "alias",
+    "alternate_query", "negative_query", "triggers",
 }
 
 
@@ -177,6 +182,148 @@ def _linked_retrieval_ids(payload: dict[str, Any], args: argparse.Namespace) -> 
     if len(set(values)) != len(values):
         raise ValueError("linked retrieval ids must be unique within one closeout")
     return values
+
+
+def _completed_retrieval(result: dict[str, Any]) -> bool:
+    return (not result.get("error") and result.get("status", "ok") == "ok"
+            and not result.get("historical_scope"))
+
+
+def _recall_review(snapshots, closeout, ctx, maintained):
+    """Derive a possible recall gap from observed results and recorded maintenance."""
+    if not snapshots or not maintained:
+        return
+    scoped = [result for result in snapshots if _completed_retrieval(result)
+              and result.get("repo") in (None, ctx.repo_name)
+              and result.get("branch") in (None, ctx.branch)]
+    if not scoped:
+        return
+    observed = {item["entry_id"].strip() for result in scoped for item in result["items"]}
+    rejected = set(closeout.get("rejected_hit_ids", [])) & observed
+    mismatches = (set(maintained) - observed) | (set(maintained) & rejected)
+    if not mismatches:
+        return
+    rows = read_jsonl(ctx.kb_path)
+    review = [row["id"] for row in rows if row.get("id") in mismatches and not row.get("_deleted")
+              and (row.get("repo"), row.get("branch")) == (ctx.repo_name, ctx.branch)]
+    if review:
+        closeout["recall_review"] = {
+            "status": "pending_review",
+            "retrieval_ids": [result["retrieval_id"] for result in scoped],
+            "unreturned_entry_ids": sorted(set(review) - observed),
+            "rejected_maintained_entry_ids": sorted(set(review) & rejected),
+        }
+
+
+def _recall_line(value: Any, limit: int) -> str:
+    if not isinstance(value, str) or len(value) > limit or len(value.splitlines()) != 1:
+        return ""
+    if any(unicodedata.category(ch).startswith("C") for ch in value):
+        return ""
+    return value.strip()
+
+
+def _recall_phrase(value: Any) -> str:
+    text = _recall_line(value, 48)
+    normalized = unicodedata.normalize("NFKC", text)
+    if not 2 <= sum(ch.isalpha() for ch in normalized) <= 36 or len(normalized.split()) > 6:
+        return ""
+    # Auto-learning accepts human wording only. Structured identifiers,
+    # numbered devices, URLs and copied sentences need explicit maintenance.
+    if any(not (ch.isalpha() or ch in " -") for ch in normalized):
+        return ""
+    return text
+
+
+def _recall_text_key(text: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFKC", text).casefold() if ch.isalnum())
+
+
+def _apply_recall_correction(closeout: dict[str, Any], payload: dict[str, Any], path: Path, *, stable_id: bool) -> dict[str, Any]:
+    from difflib import SequenceMatcher
+
+    from kb_learn_alias import RecallLearningError, learn_alias
+    from kb_sensitive_scan import sensitive_findings
+
+    correction = payload["recall_correction"]
+    receipt = {"status": "rejected"}
+    if not isinstance(correction, dict) or correction.get("authorized") is not True:
+        return {**receipt, "reason": "authorization_required"}
+    if not stable_id or set(correction) - RECALL_CORRECTION_FIELDS:
+        return {**receipt, "reason": "invalid_correction"}
+    owner_id = correction.get("entry_id")
+    retrieval_id = correction.get("retrieval_id")
+    revision = correction.get("expected_rev")
+    if (not isinstance(owner_id, str) or not RETRIEVAL_ID_RE.fullmatch(owner_id)
+            or not isinstance(retrieval_id, str) or not RETRIEVAL_ID_RE.fullmatch(retrieval_id)
+            or not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision)):
+        return {**receipt, "reason": "invalid_correction"}
+    receipt.update(entry_id=owner_id, retrieval_id=retrieval_id)
+    assessment = closeout.get("memory_review", {})
+    if assessment.get("target", "personal_kb") != "personal_kb":
+        return {**receipt, "reason": "authorization_scope_mismatch"}
+    disposition = assessment.get("disposition")
+    if (disposition != "already_recorded"
+            and not (disposition == "updated" and owner_id in closeout["updated_entry_ids"])
+            and not (disposition == "written" and owner_id in closeout["written_entry_ids"])):
+        return {**receipt, "reason": "owner_assessment_required"}
+    snapshots = payload.get("retrieval_snapshots") or [payload.get("retrieval_snapshot")]
+    origin = next((result for result in snapshots if isinstance(result, dict) and result.get("retrieval_id") == retrieval_id), None)
+    output_receipt = origin.get("receipt", {}) if origin is not None else {}
+    if (origin is None or not _completed_retrieval(origin) or origin.get("mode") != "read_only_rag_context"
+            or origin.get("intent", "") not in ("", "focus", "action")
+            or not isinstance(output_receipt, dict) or output_receipt.get("error") or output_receipt.get("status", "ok") != "ok"
+            or (origin.get("repo"), origin.get("branch")) != (closeout["repo"], closeout["branch"])):
+        return {**receipt, "reason": "retrieval_scope_unverified"}
+    if origin["items"] and origin["items"][0]["entry_id"].strip() == owner_id:
+        return {**receipt, "reason": "owner_already_ranked_first"}
+    alias = _recall_phrase(correction.get("alias"))
+    actual = _recall_line(origin.get("query"), 240)
+    alternate = _recall_line(correction.get("alternate_query"), 240)
+    negative = _recall_line(correction.get("negative_query"), 240)
+    evidence = _recall_line(correction.get("evidence"), 320)
+    triggers = correction.get("triggers", [])
+    if not isinstance(triggers, list) or len(triggers) > 3:
+        return {**receipt, "reason": "invalid_wording"}
+    triggers = [_recall_phrase(value) for value in triggers]
+    if not all([alias, actual, alternate, negative, evidence, *triggers]):
+        return {**receipt, "reason": "invalid_wording"}
+    if sensitive_findings([alias, actual, alternate, negative, evidence, *triggers]):
+        return {**receipt, "reason": "sensitive_content"}
+    original, other, control = map(_recall_text_key, (actual, alternate, negative))
+    alias_key = _recall_text_key(alias)
+    if (not all((original, other, control)) or len({original, other, control}) != 3
+            or alias_key == original or alias.casefold() not in actual.casefold()
+            or any(trigger.casefold() not in (actual + "\n" + alternate).casefold() for trigger in triggers)
+            or max(SequenceMatcher(None, probe, control, autojunk=False).find_longest_match().size
+                   for probe in (original, other)) < 2):
+        return {**receipt, "reason": "invalid_probes"}
+
+    try:
+        for previous in reversed(read_jsonl(path)):
+            if (previous.get("closeout_id"), previous.get("repo"), previous.get("branch")) != (
+                closeout["closeout_id"], closeout["repo"], closeout["branch"]
+            ):
+                continue
+            prior_learning = previous.get("recall_learning", {})
+            if prior_learning.get("status") in {"applied", "publication_uncertain", "already_processed"}:
+                return {**prior_learning, "status": "already_processed",
+                        "previous_status": prior_learning.get("previous_status", prior_learning["status"])}
+        result = learn_alias(owner_id, aliases=[alias], triggers=triggers, positive=[actual, alternate], negative=[negative],
+                             repo=closeout["repo"], branch=closeout["branch"], apply=True, expected_rev=revision,
+                             intent=origin.get("intent", ""))
+    except RecallLearningError as exc:
+        if exc.reason == "publication_uncertain":
+            return {**receipt, "status": "publication_uncertain", "reason": exc.reason}
+        return {**receipt, "reason": exc.reason}
+    except (ValueError, OSError, RuntimeError, TypeError, KeyError, AttributeError):
+        # Subprocess output can contain unredacted paths or probes. The ordinary
+        # closeout still succeeds and its receipt reports the failed stage.
+        return {**receipt, "status": "verification_failed", "reason": "validation_operation_failed"}
+    receipt["status"] = result["status"]
+    if result["status"] in {"applied", "already_present"}:
+        receipt["record_rev"] = result["record_rev"]
+    return receipt
 
 
 def _session_brief_ids(base_dir: Path) -> set[str]:
@@ -409,8 +556,9 @@ def apply_session_brief(
 
 
 @timed("closeout.build")
-def build_closeout(args: argparse.Namespace) -> dict[str, Any]:
-    payload = _read_json_payload(args)
+def build_closeout(args: argparse.Namespace, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    if payload is None:
+        payload = _read_json_payload(args)
     telemetry_present = any(key in payload for key in ("retrieval_items", "retrieval_snapshot", "retrieval_snapshots"))
     retrieval_items = _compact_retrieval_items(
         payload.get("retrieval_items", payload.get("retrieval_snapshot"))
@@ -738,6 +886,8 @@ def build_closeout(args: argparse.Namespace) -> dict[str, Any]:
             closeout["adoption_evidence"] = {entry_id: pointer.strip() for entry_id, pointer in pointers.items()}
     if rejected_hit_ids:
         closeout["rejected_hit_ids"] = rejected_hit_ids
+    maintained = {"written": written, "updated": updated}.get(review, [])
+    _recall_review(snapshots, closeout, ctx, maintained)
     gap = payload.get("memory_gap")
     if gap is not None:
         categories = {"missing_record", "missed_trigger", "missed_recall", "wrong_scope",
@@ -856,7 +1006,8 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
 
     try:
-        closeout = build_closeout(args)
+        payload = _read_json_payload(args)
+        closeout = build_closeout(args, payload)
         session_brief_payload = _read_session_brief_payload(args)
     except ValueError as exc:
         sys.stderr.write(f"{exc}\n")
@@ -869,8 +1020,20 @@ def main(argv: list[str]) -> int:
         with span("closeout.session_brief"):
             apply_session_brief(closeout, args, session_brief_payload)
         closeout["status"] = "partial_failure" if closeout.get("heat_failed_entry_ids") else "ok"
-        with span("closeout.append"):
-            append_jsonl(path, closeout)
+        if "recall_correction" in payload:
+            stable_id = bool(args.closeout_id.strip() or str(payload.get("closeout_id") or "").strip())
+            with span("closeout.recall_learning"):
+                with contextlib.ExitStack() as stack:
+                    try:
+                        stack.enter_context(bucket_lock(path.with_name("recall-learning")))
+                    except OSError:
+                        closeout["recall_learning"] = {"status": "verification_failed", "reason": "learning_lock_unavailable"}
+                    else:
+                        closeout["recall_learning"] = _apply_recall_correction(closeout, payload, path, stable_id=stable_id)
+                    append_jsonl(path, closeout)
+        else:
+            with span("closeout.append"):
+                append_jsonl(path, closeout)
     except ValueError as exc:
         sys.stderr.write(f"{exc}\n")
         return 2
@@ -878,7 +1041,9 @@ def main(argv: list[str]) -> int:
         heated_ids = closeout.get("heated_entry_ids", [])
         adopted_ids = closeout.get("adopted_entry_ids", [])
         session_brief_ids = closeout.get("session_brief_ids", [])
-        side_effects_applied = bool(adopted_ids or session_brief_ids)
+        learning = closeout.get("recall_learning", {})
+        learning_may_have_applied = learning.get("status") in {"applied", "publication_uncertain"}
+        side_effects_applied = bool(adopted_ids or session_brief_ids or learning_may_have_applied)
         sys.stderr.write(json.dumps({
             "status": "error",
             "error": "closeout_write_failed",
@@ -888,6 +1053,7 @@ def main(argv: list[str]) -> int:
             "heated_entry_ids": heated_ids,
             "adopted_entry_ids": adopted_ids,
             "session_brief_ids": session_brief_ids,
+            **({"recall_learning": learning} if learning else {}),
             "retry_safe": not side_effects_applied,
             "recovery": (
                 "Do not automatically retry: inspect KB side effects, repair closeout storage, "
@@ -909,6 +1075,7 @@ def main(argv: list[str]) -> int:
             "heated": len(closeout.get("heated_entry_ids", [])),
             "heat_failed": len(closeout.get("heat_failed_entry_ids", [])),
             "session_briefs_written": len(closeout.get("session_brief_ids", [])),
+            **({"recall_learning": closeout["recall_learning"]} if "recall_learning" in closeout else {}),
         }, ensure_ascii=False) + "\n")
 
     failed_ids = closeout.get("heat_failed_entry_ids", [])

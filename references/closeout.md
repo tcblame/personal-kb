@@ -125,3 +125,58 @@ counts reported stages by unique closeout ID. Missing feedback is unknown.
 When a maintained record has a confirmed `supersedes` edge, closeout derives `replacement_links` from the stored owner. The event keeps the predecessor, successor, scope and effective time for later review. A separate release document can be the evidence for such a change.
 
 An optional `adoption_evidence` object maps an ID already declared under an adoption effect to one short, single-line outcome pointer (up to 320 characters). For example, `{"entry-1":"delivered checklist, item 3: verified the target checkout before applying the rule"}` lets a reviewer find the observed action. A locator may cite where its source was opened. Include a pointer only when the outcome can be inspected. Earlier closeouts without this field have unknown outcome evidence. Record a verified missed or late action under the existing `memory_gap` fields.
+
+## Learning a confirmed short phrase
+
+When a completed retrieval snapshot differs from a stored entry identified in a
+`written` or `updated` memory review, `recall_review` can flag an unreturned or
+explicitly rejected maintained entry for review. A task may query one subject and
+maintain another. Inspect the evidence before reporting a `memory_gap`.
+
+After verifying the original source and the user's correction, the parent can
+authorize one alias learning attempt in the same structured closeout. Use a
+stable `closeout_id`, the actual successful `retrieval_snapshot` or
+`retrieval_snapshots`, and `memory_review` of `already_recorded`, `written`, or
+`updated`. For `written` or `updated`, include the target in the corresponding
+action IDs. Set the closeout and retrieval to the same established repo and
+branch. Current ordinary, `--focus` and `--action` retrievals supply a usable
+snapshot with `mode`, `repo`, `branch`, `query`, `retrieval_id` and `items`.
+If the assessment specifies a `target`, it must be `personal_kb`.
+
+```json
+{
+  "recall_correction": {
+    "authorized": true,
+    "entry_id": "verified-owner-id",
+    "retrieval_id": "actual-retrieval-id",
+    "expected_rev": "<current record_rev after any maintenance>",
+    "evidence": "original rule and verified correction, example turns 3 and 4",
+    "alias": "short phrase used in the original search",
+    "alternate_query": "A distinct way to look for the same owner",
+    "negative_query": "A nearby question about a different owner",
+    "triggers": []
+  }
+}
+```
+
+Use a short human phrase that appears verbatim inside the actual query. Use up
+to three optional corroborating trigger phrases from either positive question.
+Keep complete requests, machine identifiers, paths, secrets and other sensitive
+material out of aliases, triggers and saved probes. The negative question must
+exercise a nearby topic without selecting the owner. The parent is responsible
+for the provenance of the correction, the snapshot and the example questions.
+
+The learner checks the stored revision and fresh local evidence, then runs private
+before-and-after probes in the retrieval's scope and mode. The real question must
+gain a fresh, applicable first hit for the owner. The alternate question must
+also rank that owner first. Negative probes must exclude it and preserve a
+previously correct first hit. Existing saved controls still apply. A passing
+update changes only aliases, triggers and recall checks on the existing owner.
+
+Inspect `recall_learning` with `--stdout`, `--verbose`, or in the runtime event.
+`applied` records the new revision. `already_present` reports that the same
+wording and controls already exist. `already_processed` refers to the prior
+receipt for that closeout. `no_gain`, `regression`, `rejected` and
+`verification_failed` leave the owner untouched. `publication_uncertain`
+requires checking the recorded revision and index before retrying. Ordinary
+closeout success stays silent, and ordinary closeouts run no learning probes.

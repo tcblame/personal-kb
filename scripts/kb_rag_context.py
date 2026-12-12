@@ -960,6 +960,11 @@ def _explicit_alias_match(entry: dict[str, Any], terms: list[str]) -> bool:
     aliases = entry.get("aliases") or []
     for alias in aliases if isinstance(aliases, list) else [aliases]:
         phrase = str(alias).strip().casefold()
+        if (len(phrase) >= 4 and phrase.isascii() and phrase in terms
+                and phrase not in _scope_words(entry) and not _is_low_signal_term(phrase)
+                and any(kb_project_routing._mentions(q.casefold(), phrase)
+                        for q in (entry.get("recall_checks") or {}).get("positive", []))):
+            return True
         if (len(re.findall(r"[\u4e00-\u9fff]", phrase)) >= 4
                 and _informative_subject_term(phrase)
                 and _term_matches_text(phrase, " ".join(terms))):
@@ -1839,22 +1844,81 @@ def _recent_cutoff(value: str) -> datetime | None:
     return datetime.now() - timedelta(days=days)
 
 
-def _ticket_owners(query: str) -> tuple[str, list[dict]]:
-    codes = kb_source_passages.ticket_codes(query)
+def _ticket_owners(query: str, repo: str, branch: str):
+    """Keep each requested ticket independent. A shared device is a search constraint."""
+    codes = list(dict.fromkeys(m.group().casefold() for m in kb_source_passages.TICKET.finditer(query)))
     if not codes:
-        return "", []
-    matches = {}
-    for path in kb_domain._files():
-        for entry in read_jsonl(path):
-            if not entry.get("_deleted") and not entry.get("_archived"):
-                for code in codes:
-                    if kb_source_passages.owner_has_code(entry, code):
-                        matches.setdefault(code, []).append(entry)
-    if len(matches) == 1:
-        code, owners = next(iter(matches.items()))
-        if not any(other != code and kb_source_passages.same_family(code, other) for other in codes):
-            return code, owners
-    return "", []
+        return {}, set(), set()
+    matches, children, resources = {}, set(), set()
+    # A missing local ticket can exist elsewhere. Preserve the empty result for
+    # that scope instead of falling back to an unrelated local document.
+    records = [r for path in kb_domain._files() for r in read_jsonl(path)
+               if not r.get("_deleted") and not r.get("_archived")]
+    local = [r for r in records if r.get("repo") == repo and r.get("branch") == branch]
+    for code in codes:
+        owners = [r for r in records if kb_source_passages.owner_has_code(r, code)]
+        scoped = [r for r in owners if r.get("repo") == repo and r.get("branch") == branch]
+        # A legacy incident can start with a device name. Require independent
+        # local use of that identifier before overruling a title-only ticket.
+        shared = len(scoped) > 1 or any(r not in scoped and not _is_noncurrent(r)
+                     and any(code in kb_source_passages.ticket_codes(str(value))
+                             for value in (*r.get("trigger_terms", []), *r.get("aliases", [])))
+                     for r in local)
+        if scoped and all(
+            (r.get("domain") or {}).get("entity_type") in {"device", "service", "project", "component", "repository"}
+            or (shared and r.get("kind") in {"issue", "experience", "pitfall", "map"} and not r.get("domain")
+                and code not in {str(a).casefold() for a in r.get("aliases", [])})
+            for r in scoped
+        ):
+            resources.add(code)
+            continue
+        if owners:
+            matches[code] = scoped
+        else:
+            child = re.fullmatch(r"([a-z]+-?[0-9]+)[-.][a-z0-9]+", code)
+            if child and (parents := [r for r in local if kb_source_passages.owner_has_code(r, child[1])]):
+                # Only an exact mention in the parent's scoped original can
+                # support a subtask. The parent summary alone is insufficient.
+                matches[code] = parents
+                children.add(code)
+    for code in matches:
+        if any(other not in matches and kb_source_passages.same_family(code, other) for other in codes):
+            return {}, children, resources
+    return matches, children, resources
+
+
+def _topic_strength(raw: dict, query: str, terms: set[str], resources: set[str]) -> int:
+    """Use curated vocabulary to recover a local source, never story-only overlap."""
+    terms = terms - _scope_words(raw) - resources
+    aliases = [str(v).casefold() for v in (*raw.get("aliases", []), *raw.get("trigger_terms", []))]
+    title = str(raw.get("title", "")).casefold()
+    fields = [title, *aliases]
+    compact = re.sub(r"\s+", "", query)
+    exact = [v for v in aliases if len(v) >= 2 and v not in resources and not _is_low_signal_term(v)
+             and (kb_project_routing._mentions(query, v)
+                  or (not v.isascii() and re.sub(r"\s+", "", v) in compact))]
+    # A phrase may be separated by words added in ordinary conversation.
+    # Require independent words in the same title or alias, not overlapping
+    # n-grams in unrelated parts of a long record.
+    score = max((len(v) for v in exact if len(v) >= 4 and not v.isascii()), default=0)
+    for phrase in fields:
+        matched = sorted((term for term in terms if term in phrase and not _is_low_signal_term(term)
+                          and (not term.isascii() or (term.isalpha() and kb_project_routing._mentions(phrase, term)))),
+                         key=lambda x: (-len(x), x))
+        distinct = []
+        for term in matched:
+            if term in phrase:
+                distinct.append(term)
+                phrase = phrase.replace(term, " ")
+        han = [v for v in distinct if not v.isascii()]
+        latin = [v for v in distinct if v.isascii()]
+        if len(han) >= 2:
+            score = max(score, sum(map(len, han)))
+        if len(latin) >= 2 and any(v in exact for v in latin):
+            score = max(score, sum(map(len, latin)))
+    if resources.intersection(aliases) and any(v in title and not v.isascii() for v in exact):
+        score = max(score, 4)
+    return score
 
 
 _ORIGINAL_STATEMENT_INTENT = re.compile(
@@ -1920,7 +1984,8 @@ def _owner_checks(raw: dict, scoped, history, verify, *, role_query: bool = Fals
 
 def _source_owner_result(raw: dict, code: str, query: str, *, checks: dict, fallback, history,
                          synonyms: dict, snippet_limit: int, semantic=None, roles: tuple[str, ...] = (),
-                         inferred_ticket: str = "") -> dict:
+                         inferred_ticket: str = "", child: bool = False,
+                         siblings: frozenset[str] = frozenset(), topic: str = "") -> dict:
     domain = raw.get("domain") or {}
     identity = domain.get("entity_id") or raw["id"]
     display_name = next((str(alias) for alias in raw.get("aliases", []) if str(alias).casefold() == code),
@@ -1959,12 +2024,24 @@ def _source_owner_result(raw: dict, code: str, query: str, *, checks: dict, fall
             apply_summary(item, role_evidence, limit=snippet_limit, historical=bool(history))
         return item
     cutoff = min(history.known_at, history.effective_at) if history else None
-    bound = kb_source_passages.resolve_summary(
+    bound = None if child else kb_source_passages.resolve_summary(
         raw, synonyms, known=history.known_at if history else None,
         effective=history.effective_at if history else None, ticket_query=query,
     )
+    if bound and any(siblings & kb_source_passages.ticket_codes(p.get("heading", "") + " " + p["text"])
+                     for p in bound.get("evidence_passages", [])):
+        bound = None
+    if topic and bound and bound["summary_state"] == "verified" and not any(
+            topic in re.sub(r"\s+", "", p["text"].casefold()) for p in bound.get("evidence_passages", [])):
+        # A bound claim about another incident on the same device cannot
+        # establish this one. Look for the actual phrase in the originals.
+        bound = None
     passages = (bound.get("evidence_passages", []) if bound is not None else
-                kb_source_passages.find_passages(raw, query, synonyms, code=code, cutoff=cutoff, semantic=semantic))
+                kb_source_passages.find_passages(raw, query, synonyms, code=code, cutoff=cutoff,
+                                                 semantic=semantic, exact_child=child, siblings=siblings, topic=topic))
+    if child:
+        passages = [p for p in passages if code in kb_source_passages.ticket_codes(
+            p.get("heading", "") + " " + p["text"])]
     if bound is not None:
         apply_summary(item, bound, limit=snippet_limit, historical=bool(history))
     elif passages:
@@ -2284,26 +2361,42 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
         return True
 
     ticket_handled = False
+    ticket_items = {}
+    resources = set()
     if not link_only and (not args.global_search or locator) and args.search_in in ("kb", "all"):
-        ticket_code, ticket_owners = _ticket_owners(args.query)
-        if ticket_owners:
-            ticket_handled = True
-            lookup_repo, lookup_branch = reference_repo or explicit_repo, reference_branch
-            if locator and project_context:
-                lookup_repo, lookup_branch = project_context.scope["repo_id"], project_context.scope["branch"]
-            owners = [entry for entry in ticket_owners
-                      if entry.get("repo") == lookup_repo and entry.get("branch") == lookup_branch]
-            fallback = locator
+        lookup_repo, lookup_branch = reference_repo or explicit_repo, reference_branch
+        if locator and project_context:
+            lookup_repo, lookup_branch = project_context.scope["repo_id"], project_context.scope["branch"]
+        groups, children, resources = _ticket_owners(args.query, lookup_repo, lookup_branch)
+        if resources and locator and str(locator.get("title", "")).casefold() in resources:
             locator = None
-            if len(owners) == 1 and lookup_repo and lookup_branch and matches_filters(owners[0]):
+        if groups:
+            ticket_handled = True
+            fallback, locator = locator, None
+            # An attribution question spanning owners cannot establish which
+            # speaker or rule the caller meant. Preserve the original guard.
+            if evidence_roles and len(groups) > 1:
+                groups = {}
+            for code, owners in groups.items():
+                if len(ticket_items) >= requested_limit:
+                    break
+                if not (lookup_repo and lookup_branch and len(owners) == 1 and matches_filters(owners[0])):
+                    continue
                 raw = owners[0]
                 checks = _owner_checks(raw, project_context, history, verify_once, role_query=bool(evidence_roles))
-                if checks is not None:
-                    locator = _source_owner_result(
-                        raw, ticket_code, args.query, checks=checks, fallback=fallback, history=history,
-                        synonyms=synonyms, snippet_limit=max(80, args.max_snippet_chars),
-                        semantic=semantic, roles=evidence_roles,
-                    )
+                if checks is None:
+                    continue
+                if code in children and evidence_roles:
+                    continue
+                item = _source_owner_result(
+                    raw, code, args.query, checks=checks, fallback=fallback, history=history,
+                    synonyms=synonyms, snippet_limit=max(80, args.max_snippet_chars),
+                    semantic=semantic, roles=evidence_roles, child=code in children,
+                    siblings=frozenset(groups) - {code},
+                )
+                if code in children and not item.get("evidence_passages"):
+                    continue
+                ticket_items[raw["id"]] = item
 
     role_topic_handled = False
     role_scope_available = False
@@ -2422,6 +2515,13 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
         return item
 
     learned_alias_owners: set[str] = set()
+    topic_terms = kb_project_routing._terms(args.query.casefold()) if not history else set()
+    topic_scores = {}
+
+    def strength(row):
+        if row["id"] not in topic_scores:
+            topic_scores[row["id"]] = _topic_strength(row, args.query.casefold(), topic_terms, resources)
+        return topic_scores[row["id"]]
 
     @timed("retrieve.collect")
     def collect_batch(batch: dict[str, Any]) -> None:
@@ -2439,6 +2539,9 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
             locator_query = artifact_query or _has_query_text(
                 args.query, "映射", "路径", "目录", "位置", "在哪", "mapping", "locator", "location",
             )
+            if resources and not args.include_weak and not history:
+                if (raw.get("repo"), raw.get("branch")) != (reference_repo, reference_branch) or not strength(raw):
+                    continue
             named_subtopic = _named_subtopic(raw, concrete_query_terms, reference_repo, reference_branch)
             if not include_weak_lexical and not named_subtopic and not _topical_candidate(raw, concrete_query_terms, allow_paths=locator_query):
                 count("retrieve.rejected_task_topic")
@@ -2619,6 +2722,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
         # This answer locates one object. Neither session briefs nor neighbours
         # of the changed evidence supply verified claims about that object.
         candidates.clear()
+        candidates.update(ticket_items)
         owner = project_context.entities.get(locator.get("domain", {}).get("entity_id")) if locator and project_context else None
         if locator and (ticket_handled or role_topic_handled or (owner and matches_filters(owner))):
             candidates[locator["entry_id"]] = locator
@@ -2775,14 +2879,52 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
             item["retrieval_score"] = item["confidence"] = 0.8
             candidates[entry_id] = item
 
-    if evidence_roles and len(candidates) > 1:
+    matched_topics = set()
+    if (not (locator or link_only or history or ticket_handled or evidence_roles
+             or args.global_search or args.no_domain or args.no_plan)
+            and reference_bucket and reference_repo and reference_branch and requested_limit
+            and args.search_in in ("kb", "all") and args.match_mode == "any"
+            and (resources or routing.get("state") == "use")):
+        # A project match is a lead. Recheck the local record, scope, filters
+        # and source independently before returning any evidence.
+        local = [row for row in read_jsonl(reference_bucket)
+                 if row.get("id") and row.get("repo") == reference_repo and row.get("branch") == reference_branch
+                 and not row.get("_deleted") and not row.get("_archived") and not _is_noncurrent(row)
+                 and matches_filters(row) and not row.get("artifact_locator") and row.get("kind") != "map"
+                 and _subject_compatible(row, args.query, subjects, subject_topics)
+                 and not (prior_decision_query and not _is_decision_candidate(row))
+                 and not (non_kb_maintenance_query and _is_personal_kb_runtime_entry(row))
+                 and strength(row) >= (4 if resources or not candidates else 6)]
+        best = max(map(strength, local), default=0)
+        for raw in sorted(local, key=strength, reverse=True)[:min(2, requested_limit)]:
+            if strength(raw) < best:
+                continue
+            if raw["id"] in candidates and not resources:
+                matched_topics.add(raw["id"])
+                continue
+            checks = _owner_checks(raw, project_context, history, verify_once)
+            if checks is None:
+                continue
+            topic = ""
+            if resources:
+                compact = re.sub(r"\s+", "", args.query.casefold())
+                anchors = (re.sub(r"\s+", "", str(v).casefold()) for v in raw.get("trigger_terms", []))
+                topic = max((v for v in anchors if len(v) >= 4 and not v.isascii() and v in compact),
+                            key=len, default="")
+            item = _source_owner_result(raw, "", args.query, checks=checks, fallback=None, history=None,
+                                        synonyms=synonyms, snippet_limit=max(80, args.max_snippet_chars), topic=topic)
+            if item.get("source_paths"):
+                matched_topics.add(raw["id"])
+                candidates[raw["id"]] = item
+    if evidence_roles and not ticket_handled and len(candidates) > 1:
         candidates = {entry_id: item for entry_id, item in candidates.items()
                       if evidence_roles == ("current_rule",) and item.get("evidence_passages")}
     _prefer_learned_alias_to_repo_name(candidates, learned_alias_owners)
     if project_context and not args.global_search:
         project_context.prefer_local_versions(candidates)
     items = sorted(candidates.values(), key=lambda item: (
-        item.get("related_via", {}).get("type") in {"dated_name", "entity_alias", "project_name"}, float(item.get("_score") or 0.0)
+        item.get("related_via", {}).get("type") in {"dated_name", "entity_alias", "project_name"},
+        item["entry_id"] in matched_topics, float(item.get("_score") or 0.0)
     ), reverse=True)
     for item in items:
         item.pop("_score", None)
@@ -2825,6 +2967,7 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
         "limit": requested_limit,
         "mode": "read_only_rag_context",
         "repo": "global" if args.global_search else (reference_repo or ""),
+        "branch": "" if args.global_search else (reference_branch or ""),
         "query_groups": query_group_payload,
         "rejected_weak_count": rejected_count,
         "items": items,
@@ -2871,8 +3014,8 @@ def _brief_result(payload: dict[str, Any]) -> dict[str, Any]:
     if payload.get("error") or payload.get("receipt", {}).get("error"):
         return payload
     brief = {key: payload[key] for key in (
-        "retrieval_id", "query", "session_id", "topic_id", "mode", "repo", "hit_count",
-        "scope_anchors", "truncation", "project_view", "project_routing", "intent", "historical_scope",
+        "retrieval_id", "query", "session_id", "topic_id", "mode", "repo", "branch", "hit_count",
+        "scope_anchors", "truncation", "project_view", "project_routing", "intent", "historical_scope", "access_check",
     ) if key in payload}
     context = payload.get("domain_context", {})
     if context and (payload.get("project_view") or context.get("project_id") or context.get("state") == "ambiguous"
@@ -2937,6 +3080,8 @@ def _print_markdown(payload: dict[str, Any]) -> None:
     rejected_weak = payload.get("rejected_weak_count", 0)
     if payload.get("project_routing"):
         sys.stdout.write("KB_PROJECT_ROUTING " + json.dumps(payload["project_routing"], ensure_ascii=False) + "\n")
+    if payload.get("access_check"):
+        sys.stdout.write(payload["access_check"] + "\n")
     if payload.get("historical_scope"):
         sys.stdout.write("KB_HISTORICAL_SCOPE " + json.dumps(payload["historical_scope"], ensure_ascii=False) + "\n")
     if payload.get("domain_context", {}).get("state") in {"resolved", "ambiguous"}:
@@ -3107,6 +3252,13 @@ def main(argv: list[str]) -> int:
                     _validate_scope_anchors(task_query, [anchor])
                     args.query += " " + value
         payload = build_context(args)
+        if (not args.action and not payload.get("historical_scope") and
+                re.search(r"反向\s*ssh|ssh\s*(?:回|连接|隧道)|远程桌面|自动回连|网关.{0,6}隧道|\badb\b", task_query, re.I)
+                and re.search(r"调试|排查|连不上|拒绝连接|中断|断了|修复|恢复|重装|没声|无法连接|收不到|重建|接回", task_query)):
+            payload["access_check"] = (
+                "给出手动恢复建议前，先核对目标设备已有配置、自动回连和上次成功回执。"
+                "缺少依据时按设备和接入方式单独查 --action，再核对现场。"
+            )
         if selected is not None:
             payload["task_query"] = task_query
             payload["intent"] = "action" if args.action is not None else "focus"

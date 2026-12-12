@@ -109,6 +109,62 @@ class RetrievalReliabilityTests(unittest.TestCase):
         self.legacy("duplicate", "WK-742 duplicated", ["queue.md"], aliases=["WK-742"])
         self.assertEqual(self.retrieve("WK-742 人工复核等待多久？")["items"], [])
 
+    def test_ticket_evidence_stays_under_its_own_heading_across_prefixes(self):
+        self.write("register.md", "# OPS-17\n\nReceived.\n\n# PAY-28\n\nCallback timeout is 90 seconds.\n")
+        self.commit()
+        self.legacy("ops", "OPS-17 case", ["register.md"], aliases=["OPS-17"])
+        self.legacy("pay", "PAY-28 case", ["register.md"], aliases=["PAY-28"])
+        hits = {i["entry_id"]: i for i in self.retrieve("OPS-17 PAY-28 callback timeout")["items"]}
+        self.assertEqual(set(hits), {"ops", "pay"})
+        self.assertEqual(hits["ops"]["applicability_state"], "locate_only")
+        self.assertFalse(hits["ops"].get("evidence_passages"))
+        self.assertIn("90 seconds", hits["pay"]["summary"])
+        self.assertFalse(self.retrieve("OPS-17 PAY-28 callback timeout", branch="release")["items"])
+
+    def test_legacy_incident_with_unique_number_keeps_its_locator(self):
+        self.write("payment.md", "# INC-42\n\nPayment callback timeout is 12 seconds.\n")
+        self.commit()
+        self.legacy("payment", "INC-42 Payment callback timeout", ["payment.md"],
+                    kind="issue", aliases=["payment callback"])
+        item, = self.retrieve("INC-42")["items"]
+        self.assertEqual((item["entry_id"], item["applicability_state"]), ("payment", "locate_only"))
+        self.assertIn("12 seconds", self.retrieve("INC-42 payment callback timeout")["items"][0]["summary"])
+
+    def test_shared_device_number_does_not_bind_all_queries_to_one_incident(self):
+        self.write("cache.md", "# X77\n\n事件缓存溢出后需要核对缓存水位。\n")
+        self.write("relay.md", "# 网络\n\n反向隧道中断时检查自动回连。\n")
+        self.commit()
+        self.legacy("overflow", "X77 事件缓存溢出", ["cache.md"], aliases=["事件缓存溢出"],
+                    kind="issue", trigger_terms=["X77", "事件缓存溢出"])
+        self.legacy("relay", "反向隧道中断", ["relay.md"], aliases=["反向隧道中断"],
+                    kind="issue", trigger_terms=["X77", "反向隧道"])
+        for question, wanted in [("X77 反向隧道中断", "relay"), ("X77 事件缓存溢出", "overflow")]:
+            hit, = self.retrieve(question)["items"]
+            self.assertEqual(hit["entry_id"], wanted)
+            self.assertEqual(hit["summary_state"], "verified")
+        self.assertFalse(self.retrieve("X77 午餐订单")["items"])
+        self.assertFalse(self.retrieve("X77 事件缓存溢出", "--kind", "requirement")["items"])
+
+    def test_child_identifier_needs_its_own_non_archived_passage(self):
+        self.write("issues.md", "# TK20-02\n\n班级进度支持分组。\n\n# TK20-03\n\n班级进度支持下载。\n")
+        self.commit()
+        self.legacy("parent", "TK20 教学", ["issues.md"], aliases=["TK20"])
+        for question in ("TK20-02 班级进度", "TK20-02"):
+            hit, = self.retrieve(question)["items"]
+            self.assertEqual(hit["entry_id"], "parent")
+            self.assertIn("分组", hit["summary"])
+            self.assertNotIn("下载", hit["summary"])
+        self.assertFalse(self.retrieve("TK20-09 班级进度")["items"])
+
+    def test_access_check_uses_original_task_even_after_an_empty_focused_lookup(self):
+        task = "通过反向 SSH 调试昨天的录音，收不到声音"
+        for output in ("--compact", "--brief", "--json"):
+            result = self.retrieve(task, "--focus", "录音设备", output=output)
+            self.assertFalse(result["items"])
+            self.assertIn("--action", result["access_check"])
+        self.assertNotIn("access_check", self.retrieve(task, "--action", "反向 SSH"))
+        self.assertNotIn("access_check", self.retrieve("讲解反向 SSH 的用途"))
+
     def test_legacy_cutoff_opens_the_old_git_blob_in_every_output(self):
         self.write("changes.md", "\n## Ticket register\n\n| Ticket | Queue state |\n| --- | --- |\n"
                                  "| WK-986 | Queue test passed, release pending |\n\n"

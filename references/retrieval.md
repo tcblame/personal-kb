@@ -94,6 +94,10 @@ existing recall rules; `--include-weak` remains the explicit diagnostic escape.
 
 Repository basenames and path components cannot satisfy the exact-identifier shortcut on a multi-anchor query. In a Chinese query, two distinct short curated triggers appearing in the same record title or alias can jointly establish a topic. A literal compound notation or qualified identifier in the record's triggers can also supply an original anchor. These routes still pass the normal scope, eligibility and freshness checks.
 
+An incident title that starts with a shared device identifier does not reserve every query about that device. Keep the device and the particular symptom together. Check the cited passage for that incident. For multiple work orders, review each identifier and its sources separately. An item with `applicability_state=locate_only` gives a place to look. It establishes no answer. A child number needs an exact mention in the parent's original evidence. A paragraph under another requested ticket is excluded even when its prefix differs.
+
+An `access_check` in the receipt refers to the original task, including when the focused application question returns no hits. Check the device configuration and the last successful connection before proposing manual recovery. Use a separate `--action` query when those facts are missing. No second lookup or device operation runs automatically.
+
 When Codex, Claude, or Gemini is the query subject, its name remains an anchor.
 Default candidate filtering requires a matching topic as well; a product name
 alone, or only generic overlaps such as `token` and conversation, must not admit

@@ -2,6 +2,7 @@
 """Public isolated regressions for structured closeout and quality reporting."""
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
@@ -33,9 +34,12 @@ class CloseoutContractTests(unittest.TestCase):
     def call(self, payload, *extra):
         path = self.directory / "closeout.json"
         path.write_text(json.dumps(payload))
+        return self.kb_call("closeout", "--json-file", str(path), *extra)
+
+    def kb_call(self, *argv):
         out, err = io.StringIO(), io.StringIO()
         with patch.dict(os.environ, self.env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = kb.main(["closeout", "--json-file", str(path), *extra])
+            code = kb.main(list(argv))
         return code, out.getvalue(), err.getvalue()
 
     def rows(self):
@@ -223,6 +227,221 @@ class CloseoutContractTests(unittest.TestCase):
         self.assertEqual(report["unique_closeout_ids"], 1)
         self.assertEqual(report["duplicate_closeout_rows"], 1)
         self.assertEqual(path.read_bytes(), before)
+
+    def recall_fixture(self, *, retained=False, bound=False, language="en"):
+        source = self.directory / "survey-policy.txt"
+        if language == "zh":
+            title = "表单断点续填规则"
+            story = "作答中断后保留进度，重新进入表单可继续填写。"
+            aliases = ["表单续填", "作答进度"]
+            triggers = ["填写中断", "续填规则", "作答记录"]
+        else:
+            title = "Questionnaire draft persistence"
+            story = "The draft remains until the respondent resumes."
+            aliases = ["form draft", "survey progress"]
+            triggers = ["questionnaire draft", "form persistence", "stored answer"]
+        source.write_text(f"{title}: {story}\n", encoding="utf-8")
+        entry = {"kind": "issue", "title": title, "story": story, "aliases": aliases,
+                 "trigger_terms": triggers, "source_paths": [str(source)]}
+        if bound:
+            entry["summary_sources"] = [{"source_path": str(source), "anchor": title, "claim": "persistence"}]
+        if retained:
+            result = self.kb_call("retain", "--path", str(source), "--project-key", "fixture",
+                                  "--case-id", "survey-policy", "--category", "logs")
+            self.assertEqual(result[0], 0, result[2])
+            asset = json.loads(result[1])
+            entry.pop("source_paths")
+            entry["evidence_refs"] = [{"type": "retained", "value": asset["asset_id"], "path": source.name}]
+        encoded = base64.b64encode(json.dumps(entry).encode("utf-8")).decode("ascii")
+        result = self.kb_call("remember", "--entry-b64", encoded, "--repo", "fixture", "--branch", "main")
+        self.assertEqual(result[0], 0, result[2])
+        return json.loads(result[1])
+
+    def retrieve(self, query, *extra):
+        result = self.kb_call("retrieve", query, "--repo", "fixture", "--branch", "main", "--json", *extra)
+        self.assertEqual(result[0], 0, result[2])
+        return json.loads(result[1])
+
+    def correction_fixture(self, entry, snapshot):
+        return {
+            "closeout_id": "verified-wording", "retrieval_snapshot": snapshot,
+            "memory_review": {"disposition": "written", "reason": "recorded verified questionnaire policy"},
+            "written_entry_ids": [entry["id"]],
+            "recall_correction": {
+                "authorized": True, "entry_id": entry["id"], "retrieval_id": snapshot["retrieval_id"],
+                "expected_rev": entry["record_rev"], "alias": "cloudnap",
+                "alternate_query": "What is the questionnaire draft persistence policy?",
+                "negative_query": "How can the audio queue recover?",
+                "evidence": "survey-policy.txt, user clarification in example turn 3",
+            },
+        }
+
+    def test_snapshot_maintenance_mismatch_requests_review_without_learning(self):
+        entry = self.recall_fixture()
+        snapshot = self.retrieve("How can the cloudnap recover?")
+        payload = self.correction_fixture(entry, snapshot)
+        payload.pop("recall_correction")
+        path = self.root / "records/fixture/main/kb.jsonl"
+        before = path.read_bytes()
+        with patch("kb_learn_alias.learn_alias") as learner:
+            self.assertEqual(self.call(payload, "--repo", "fixture", "--branch", "main"), (0, "", ""))
+            learner.assert_not_called()
+        row = self.rows()[0]
+        self.assertEqual(row["recall_review"], {"status": "pending_review", "retrieval_ids": [snapshot["retrieval_id"]],
+                                                "unreturned_entry_ids": [entry["id"]], "rejected_maintained_entry_ids": []})
+        self.assertNotIn("recall_learning", row)
+        self.assertNotIn("memory_gap", row)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_verified_wording_is_learned_and_recalled_afterward_once(self):
+        entry = self.recall_fixture(retained=True)
+        query = "How can the cloudnap recover?"
+        saved = self.directory / "original-retrieval.json"
+        snapshot = self.retrieve(query, "--receipt-output", str(saved))
+        self.assertEqual(snapshot, json.loads(saved.read_text()))
+        self.assertNotIn(entry["id"], [hit["entry_id"] for hit in snapshot["items"]])
+        payload = self.correction_fixture(entry, snapshot)
+        manifest = self.root / "manifests/retained-files.jsonl"
+        original_manifest = manifest.read_bytes()
+        self.assertEqual(self.call(payload, "--repo", "fixture", "--branch", "main"), (0, "", ""))
+        receipt = self.rows()[0]["recall_learning"]
+        self.assertEqual(receipt["status"], "applied", receipt)
+        self.assertEqual(receipt["entry_id"], entry["id"])
+        self.assertNotEqual(receipt["record_rev"], entry["record_rev"])
+        self.assertNotIn("cloudnap", json.dumps(receipt))
+        self.assertEqual(self.retrieve(query)["items"][0]["entry_id"], entry["id"])
+        self.assertNotIn(entry["id"], [hit["entry_id"] for hit in self.retrieve("How can the audio queue recover?")["items"]])
+        path = self.root / "records/fixture/main/kb.jsonl"
+        learned = path.read_bytes()
+        self.assertEqual(json.loads(learned)["aliases"], ["form draft", "survey progress", "cloudnap"])
+        self.assertEqual(self.call(payload, "--repo", "fixture", "--branch", "main"), (0, "", ""))
+        self.assertEqual(self.rows()[-1]["recall_learning"]["status"], "already_processed")
+        self.assertEqual(path.read_bytes(), learned)
+        self.assertEqual(manifest.read_bytes(), original_manifest)
+
+    def test_verified_chinese_wording_learns_the_alias_and_preserves_the_negative_control(self):
+        entry = self.recall_fixture(language="zh")
+        query = "云端问卷暂存如何恢复？"
+        alternate = "表单断点续填规则是什么？"
+        negative = "云端音频队列如何恢复？"
+        snapshot = self.retrieve(query)
+        before_negative = [hit["entry_id"] for hit in self.retrieve(negative)["items"]]
+        self.assertNotIn(entry["id"], [hit["entry_id"] for hit in snapshot["items"]])
+        self.assertNotIn(entry["id"], before_negative)
+        payload = self.correction_fixture(entry, snapshot)
+        payload["recall_correction"].update(
+            alias="云端问卷暂存", alternate_query=alternate, negative_query=negative,
+            evidence="survey-policy.txt；用户确认‘云端问卷暂存’指的是表单断点续填。",
+        )
+        self.assertEqual(self.call(payload, "--repo", "fixture", "--branch", "main"), (0, "", ""))
+        receipt = self.rows()[0]["recall_learning"]
+        self.assertEqual(receipt["status"], "applied", receipt)
+        for positive in (query, alternate):
+            item = self.retrieve(positive)["items"][0]
+            self.assertEqual((item["entry_id"], item["freshness_state"]), (entry["id"], "fresh"))
+        self.assertEqual([hit["entry_id"] for hit in self.retrieve(negative)["items"]], before_negative)
+        persisted = json.loads((self.root / "records/fixture/main/kb.jsonl").read_bytes())
+        self.assertIn("云端问卷暂存", persisted["aliases"])
+        self.assertEqual(persisted["recall_checks"], {"positive": [query, alternate], "negative": [negative]})
+
+    def test_untrusted_or_mismatched_corrections_never_reach_candidate_validation(self):
+        entry = self.recall_fixture()
+        snapshot = self.retrieve("How can the cloudnap recover?")
+        payload = self.correction_fixture(entry, snapshot)
+        correction = payload["recall_correction"]
+        path = self.root / "records/fixture/main/kb.jsonl"
+        before = path.read_bytes()
+        cases = [
+            ({"retrieval_snapshot": {**snapshot, "branch": "other"}}, {}, "retrieval_scope_unverified"),
+            ({"memory_review": {**payload["memory_review"], "target": "builtin_memory"}}, {}, "authorization_scope_mismatch"),
+            ({}, {"retrieval_id": "different-result"}, "retrieval_scope_unverified"),
+            ({}, {"authorized": "true"}, "authorization_required"),
+            ({}, {"alias": "How can the cloudnap recover"}, "invalid_probes"),
+            ({}, {"alias": "B02"}, "invalid_wording"),
+            ({}, {"negative_query": "=".join(("api_key", "abcdefgh1234"))}, "sensitive_content"),
+            ({}, {"negative_query": "zzz zzz"}, "invalid_probes"),
+        ]
+        with patch("kb_learn_alias.learn_alias") as learner:
+            for overrides, changes, reason in cases:
+                with self.subTest(reason=reason):
+                    self.assertEqual(self.call({**payload, **overrides, "recall_correction": {**correction, **changes}},
+                                               "--repo", "fixture", "--branch", "main"), (0, "", ""))
+                    receipt = self.rows()[-1]["recall_learning"]
+                    self.assertEqual((receipt["status"], receipt["reason"]), ("rejected", reason))
+            learner.assert_not_called()
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_stale_revision_and_regression_leave_the_verified_record_unchanged(self):
+        from kb_learn_alias import learn_alias
+
+        entry = self.recall_fixture()
+        snapshot = self.retrieve("How can the cloudnap recover?")
+        payload = self.correction_fixture(entry, snapshot)
+        correction = payload["recall_correction"]
+        path = self.root / "records/fixture/main/kb.jsonl"
+        before = path.read_bytes()
+        stale = {**payload, "recall_correction": {**correction, "expected_rev": "0" * 64}}
+        self.assertEqual(self.call(stale, "--repo", "fixture", "--branch", "main"), (0, "", ""))
+        self.assertEqual(self.rows()[-1]["recall_learning"]["reason"], "owner_revision_changed")
+        negative = "How can the cloudnap audio queue recover?"
+        self.assertNotIn(entry["id"], [hit["entry_id"] for hit in self.retrieve(negative)["items"]])
+        regression = {**payload, "recall_correction": {**correction, "negative_query": negative}}
+        trial = {}
+
+        def observe_trial(*args, **kwargs):
+            trial.update(learn_alias(*args, **kwargs))
+            return trial
+
+        with patch("kb_learn_alias.learn_alias", side_effect=observe_trial):
+            self.assertEqual(self.call(regression, "--repo", "fixture", "--branch", "main"), (0, "", ""))
+        self.assertEqual(self.rows()[-1]["recall_learning"]["status"], "regression")
+        after = {probe["query"]: probe for probe in trial["after"]}
+        self.assertTrue(after[snapshot["query"]]["passed"])
+        self.assertTrue(after[correction["alternate_query"]]["passed"])
+        self.assertFalse(after[negative]["passed"])
+        self.assertIn(entry["id"], after[negative]["ids"])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_source_change_after_trial_prevents_publication(self):
+        from kb_learn_alias import invoke
+
+        entry = self.recall_fixture(bound=True)
+        snapshot = self.retrieve("How can the cloudnap recover?")
+        payload = self.correction_fixture(entry, snapshot)
+        path = self.root / "records/fixture/main/kb.jsonl"
+        original = path.read_bytes()
+        publication_errors = []
+
+        def change_source_before_publication(root, argv):
+            if root != self.root or argv[0] != "update":
+                return invoke(root, argv)
+            self.assertEqual(path.read_bytes(), original)
+            (self.directory / "survey-policy.txt").write_text(
+                "Questionnaire draft persistence: Drafts are now deleted when the respondent leaves.\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "evidence snapshot is not fresh") as rejection:
+                invoke(root, argv)
+            publication_errors.append(rejection.exception)
+            raise rejection.exception
+
+        with patch("kb_learn_alias.invoke", side_effect=change_source_before_publication):
+            self.assertEqual(self.call(payload, "--repo", "fixture", "--branch", "main"), (0, "", ""))
+        self.assertEqual(len(publication_errors), 1)
+        self.assertEqual(self.rows()[-1]["recall_learning"]["status"], "verification_failed")
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_focused_retrieval_intent_is_preserved_for_verified_correction(self):
+        entry = self.recall_fixture()
+        query = "How can the cloudnap recover?"
+        for intent in ("focus", "action"):
+            with self.subTest(intent=intent):
+                result = self.retrieve("Task wording with an independent subject", f"--{intent}", query)
+                payload = self.correction_fixture(entry, result)
+                with patch("kb_learn_alias.learn_alias", return_value={"status": "no_gain"}) as learner:
+                    self.assertEqual(self.call(payload, "--repo", "fixture", "--branch", "main"), (0, "", ""))
+                    self.assertEqual(learner.call_args.kwargs["positive"][0], query)
+                    self.assertEqual(learner.call_args.kwargs["intent"], intent)
 
 
 def main():
