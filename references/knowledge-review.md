@@ -1,0 +1,21 @@
+# Durable knowledge and corrections
+
+## Assess before writing
+
+Assess a verified reusable cause, fix, mapping, requirement, decision or pitfall independently of retrieval and adoption. Skip guesses, temporary state, failed attempts and raw conversation dumps. Check current authorization for the actual destination before remember or update. Saving a requested report does not itself authorize durable memory. A Skill instruction to assess candidates never overrides a higher-priority restriction. An explicit-only memory rule requires an explicit request. An unspecified memory prohibition does not authorize Personal KB. When scope is unresolved, retain the candidate in an authorized deliverable and assess it as `pending_verification` or `blocked_by_instruction`. Record the restriction target and source when known. Leave unknown metadata explicit and never guess its source.
+
+An ordinary build, lesson, page count or release listed in a maintained project ledger belongs there. Reuse the existing KB locator. A new ledger line needs no durable KB write. Create one locator if people will need help finding the ledger and update it when location or scope changes. Honor the destination of an explicit retention request. A fixed version with an independent recovery, delivery or acceptance purpose can warrant its own evidence or locator. A confirmed decision, exception or repeatable fix from routine work belongs in its own record, with evidence and applicable scope. For a lasting workflow correction, update the governing instructions within the authorized scope.
+
+Before an authorized write, read the actual `config.json` and [record-schema.md](record-schema.md), verify current evidence and check duplicates. Update the existing record or add a concise new one. Use expected revisions for concurrent updates and report actual written or updated IDs only after success. Frequent rejection alone does not justify changing a record.
+
+Use the one physical `storage.root` with `storage.records` as the durable retrieval corpus. Repo, branch and kind are logical facets. Retained files, manifests, runtime and cache are separate configured child paths. Indexes and project views are rebuildable. Do not create another root to repair routing. Use the existing retain mechanism for reusable evidence and artifacts. See [retrieval.md](retrieval.md) and [maintenance.md](maintenance.md).
+
+## Update the original record
+
+When the user changes an earlier decision, branch or device, or points to a missed requirement, resolve the original owner and read the cited decision or current project authority. Review the existing record even if retrieval missed or did not help. Zero hits or zero adoption do not establish `not_reusable`. For a confirmed change, compare old and new rules, date the change with its evidence and identify where each still applies. Preserve still-valid parts and historical evidence. A release note can point to the owner. Keep implementation and deployment as separately dated observations. If authorized, update at the current revision. Otherwise report the specific correction candidate in the deliverable.
+
+Keep independently queried tickets and resources on their own records. Put the user's short name or ticket number in its owner's aliases and check the ordinary wording after updating. When the user confirms a rename or scope change, append dated evidence to that same object. See [domain-model.md](domain-model.md).
+
+When the user's wording misses a verified owner, check the original source and target revision. With permission to learn, include one `recall_correction` for that lookup in [closeout.md](closeout.md). Supply the user's short expression, an independent paraphrase and one nearby wrong subject. The paired check runs before saving. An ambiguous match stays a review lead. A device name alone does not identify a single incident. See [retrieval.md](retrieval.md) for manual checks.
+
+When a correction or repeat failure reveals a gap, record the verified stage and evidence pointer in the existing closeout and use the case to test the corresponding storage, retrieval or action change. If a claimed adoption would otherwise be hard to check, add a short pointer to the decision, fix or delivered artifact. Use the structured fields in [closeout.md](closeout.md).

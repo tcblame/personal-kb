@@ -276,3 +276,18 @@ For everyday use, typically one or two questions, answer accuracy and coverage o
 仓内 20 个回归脚本及 54 题路由预检通过。发布检查从维护仓运行，含公开包扫描和根目录验证。按日常 WSL 目录另跑 35 个非打包回归。应用查询、接入动作与无关任务的六个场景已核对。另一次独立盲评中两份接入指引各通过 8/8，未采用冗长扩写。实际减少的用户提醒和返工仍需从后续会话观察。
 
 同日已将实现 `fb1e544` 安装到日常环境。WSL 更新 5 个运行模块，WSL 和 Windows 各更新 3 份指引，保留两端私有配置及 Windows 转调用。两端指纹一致。同一业务项目目录下，各通过 17/17，目标条目所引 20 处 Git 原文和 2 处留存原文均能在指定行内核到。合问中有单项仅定位。父目录下 Windows 为 16/17，微信绑定问题要求澄清，WSL 在同目录复现。已安装程序通过 29 项隔离收尾测试。安装后复测前后正式记录、运行日志、清单与留存文件共 323 个受保护文件未变。宽泛 PLC 查询仍可能带入无关结果，补充回放中有查询耗时超过 100 秒。
+
+## 2026-12-14 · Load task evidence and knowledge review on demand
+
+The approved Codex instruction cleanup keeps the existing trigger and wrapper.
+The entry point now links to task-evidence.md for scoped history and client
+checks, and knowledge-review.md for corrections, permission and retention.
+Keep both files with the entry point. No script, private config or storage
+changes are required. Restore all three documents together for rollback.
+
+The entry point decreased from 18,989 to 6,036 UTF-8 bytes. Both installations
+and the source have matching content, valid frontmatter and reachable links.
+The guarded smoke check passed 8 of 8. Paired instruction exercises with GPT-6.3
+Astra High covered current evidence, device history, two-topic closeout,
+read-only boundaries and revision-safe corrections. Both versions met those
+checks. This verifies routing examples, not production recall or total token use.
