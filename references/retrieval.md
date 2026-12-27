@@ -157,6 +157,8 @@ Use `source_paths` for current workspace files and `evidence_refs` for typed evi
 
 The durable record keeps the conclusion and pointer, not the bytes. Local manifests may resolve the asset to absolute origin/stored paths. Public export removes those paths and all real corpus rows.
 
+When a record already has snapshots, every retained asset ID needs a matching snapshot. A newly attached receipt without one triggers `needs_recheck` unless a stronger warning applies. Check the original and its manifest before using `update --refresh-evidence`. Retrieval never refreshes evidence automatically.
+
 ## Full local archival
 
 When the user requests complete project evidence, use `retain` with the default `copy` mode and a stable case ID. Categories include `database`, `resources`, `datasets`, `logs`, `configs`, `verification`, `conversation`, `screenshots`, and `attachments`. SHA-256 deduplication may reuse bytes across cases while keeping a new asset relation. `verify` checks the stored bytes or confirms an external reference.

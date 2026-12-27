@@ -722,6 +722,13 @@ def verify_entry_evidence(
     workspace_value = workspace_dir or entry.get("workspace_dir") or os.getcwd()
     workspace = Path(str(workspace_value)).expanduser().resolve(strict=False)
     _prefetch_ancestors(workspace, snapshots)
+    # A later attachment can be registered after the last snapshot refresh.
+    # Match asset IDs so a duplicate snapshot cannot hide a missing one.
+    refs = entry.get("evidence_refs")
+    pending_assets = {
+        str(ref.get("value") or "").strip() for ref in refs
+        if isinstance(ref, dict) and ref.get("type") == "retained"
+    } if isinstance(refs, list) else set()
     items: list[dict[str, Any]] = []
     for snapshot in snapshots:
         count("evidence.snapshots_checked")
@@ -737,12 +744,17 @@ def verify_entry_evidence(
         elif snapshot_type in {"file", "directory"}:
             result = _verify_plain_snapshot(snapshot, workspace)
         elif snapshot_type in {"retained", "retained_reference"}:
+            pending_assets.discard(str(snapshot.get("asset_id") or "").strip())
             result = _verify_retained_snapshot(snapshot)
         elif snapshot_type == "missing":
             result = {"state": "unresolvable", "reason": "evidence was missing when snapshotted"}
         else:
             result = {"state": "unresolvable", "reason": f"unsupported snapshot type: {snapshot_type or '<empty>'}"}
         items.append({"type": snapshot_type, "source_path": snapshot.get("source_path", ""), **result})
+
+    if pending_assets:
+        items.append({"type": "retained", "source_path": "", "state": "needs_recheck",
+                      "reason": "A retained reference lacks a snapshot. Verify it before --refresh-evidence."})
 
     state = max((item["state"] for item in items), key=lambda value: _STATE_PRIORITY.get(value, 99))
     warning = "" if state == "fresh" else f"{state}: " + "; ".join(

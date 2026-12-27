@@ -54,6 +54,31 @@ class OptimizationTests(unittest.TestCase):
         self.repo = make_repo(self.root / "repo")
         self.entry = entry(self.repo)
 
+    def test_added_retained_ref_needs_its_own_snapshot(self):
+        asset = self.root / "receipt.txt"
+        asset.write_text("verified receipt")
+        first = {"type": "retained", "value": "asset_250401_001", "path": "receipt.txt"}
+        second = {"type": "retained", "value": "asset_250401_002", "path": "second.txt"}
+        manifest = {first["value"]: {"status": "active", "stored_path": str(asset)},
+                    second["value"]: {"status": "external_reference", "locator": "urn:example:other"}}
+        row = {**self.entry, "evidence_refs": [first, {"type": "conversation", "value": "example"}]}
+        with patch.object(evidence, "_retained_manifest_row", side_effect=manifest.get), \
+                patch.object(kb_lib, "retained_files_dir", return_value=self.root):
+            row["evidence_snapshots"] = evidence.capture_evidence_snapshots(row, self.repo)
+            self.assertEqual(evidence.verify_entry_evidence(row)["state"], "fresh")
+            row["evidence_refs"].append(second)
+            missing = evidence.verify_entry_evidence(row)
+            self.assertEqual(missing["state"], "needs_recheck")
+            self.assertEqual(missing["applicability_state"], "needs_review")
+            self.assertNotIn(second["value"], missing["warning"])
+            row["evidence_snapshots"] = evidence.capture_evidence_snapshots(row, self.repo)
+            self.assertEqual(evidence.verify_entry_evidence(row)["state"], "fresh")
+            # Equal counts with different asset IDs must not pass.
+            row["evidence_snapshots"][-1] = row["evidence_snapshots"][-2]
+            self.assertEqual(evidence.verify_entry_evidence(row)["state"], "needs_recheck")
+            (self.repo / "evidence file.txt").write_text("local change")
+            self.assertEqual(evidence.verify_entry_evidence(row)["state"], "dirty_worktree")
+
     def test_status_and_index_nonzero_never_become_fresh(self):
         original = evidence.subprocess.run
         for failed_command in ("status", "ls-files"):
