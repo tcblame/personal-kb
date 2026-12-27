@@ -248,14 +248,14 @@ def read_source(entry: dict, value: str, cutoff: datetime | None = None, *, stri
                 if checked_branch != branch or not head or kb_evidence._worktree_state(repo, relative) != "clean":
                     return None
                 if captured and (not kb_evidence.FULL_OID_RE.fullmatch(captured) or
-                                 kb_evidence._run_git(repo, "merge-base", "--is-ancestor", captured, head)[0]):
+                                 kb_evidence._object_fact(repo, "merge-base", "--is-ancestor", captured, head)[0]):
                     return None
                 return _git_blob(repo, head, relative)
             result, head, _ = kb_evidence._run_git(repo, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}")
             if result or not kb_evidence.FULL_OID_RE.fullmatch(head):
                 return None
             if captured and (not kb_evidence.FULL_OID_RE.fullmatch(captured) or
-                             kb_evidence._run_git(repo, "merge-base", "--is-ancestor", captured, head)[0]):
+                             kb_evidence._object_fact(repo, "merge-base", "--is-ancestor", captured, head)[0]):
                 return None
             result, history, _ = kb_evidence._run_git(
                 repo, "log", "--first-parent", "--full-history", "--format=%H%x09%cI", head, "--", relative,
@@ -550,7 +550,10 @@ def _semantic_winner(candidates: list[Candidate], *, billing: bool = False) -> C
 def find_passages(entry: dict, query: str, synonyms: dict, *, code: str = "", cutoff: datetime | None = None,
                   require_snapshot: bool = False, semantic: LocalSemantic | None = None,
                   rule_only: bool = False, exact_child: bool = False,
+                  child_locators: list[dict] | None = None,
                   siblings: frozenset[str] = frozenset(), topic: str = "") -> list[dict]:
+    parent = re.sub(r"[-.][a-z0-9]+$", "", code) if exact_child else ""
+
     def ticket(value: str) -> bool:
         return value in siblings or same_family(value, code)
 
@@ -590,6 +593,15 @@ def find_passages(entry: dict, query: str, synonyms: dict, *, code: str = "", cu
             head = " ".join(part[1] for part in headings)
             body_codes = {value for value in ticket_codes(body) if ticket(value)}
             headed_codes = {value for value in ticket_codes(head) if ticket(value)}
+            # An exact child in a parent table can locate the register even
+            # when no text supports the question. Never reuse the parent as
+            # evidence or expose the row as a fact just because the ID matches.
+            if (child_locators is not None and not child_locators and exact_child and not cutoff
+                    and body_codes == {code} and headed_codes <= {code, parent}
+                    and not ARCHIVE_HEADING.search(head) and len(body) <= 1800
+                    and not sensitive_findings([head, body])):
+                child_locators.append({"source_at_commit": {"path": source.path, "commit": source.commit}}
+                                      if source.commit else {"source_paths": [source.path]})
             if (body_codes - {code}) or (headed_codes - {code}):
                 continue
             direct = code in body_codes or code in headed_codes
@@ -630,7 +642,14 @@ def find_passages(entry: dict, query: str, synonyms: dict, *, code: str = "", cu
     for item in matches:
         item.lexical = _evidence_score(item.body_hits, item.heading_hits, frequency, len(matches))
     matches.sort(key=lambda item: (-item.rank(), item.source.path, item.first))
-    if semantic is not None and not states and not sensitive_findings(query):
+    supported = []
+    for item in states or matches:
+        topical = not focus or bool(focus & (item.body_hits | item.heading_hits)) or item.affinity >= 2
+        if item.status or topical and item.lexical or (exact_child and item.direct and (item.lexical or not terms)):
+            supported.append(item)
+    # Semantics only break ties or recover a paraphrase when no lexical
+    # answer exists. With one supported answer the model cannot change it.
+    if semantic is not None and not states and len(supported) != 1 and not sensitive_findings(query):
         _semantic_rank(matches, residual, semantic)
     semantic_winner = _semantic_winner(matches, billing=billing)
     scores = [item.semantic for item in matches if item.semantic is not None]
@@ -642,11 +661,6 @@ def find_passages(entry: dict, query: str, synonyms: dict, *, code: str = "", cu
         contribution = (item.semantic - centre) if item.semantic is not None else 0
         return item.rank() + max(-2, min(2, contribution * 10))
 
-    supported = []
-    for item in states or matches:
-        topical = not focus or bool(focus & (item.body_hits | item.heading_hits)) or item.affinity >= 2
-        if item.status or topical and item.lexical or (exact_child and item.direct and (item.lexical or not terms)):
-            supported.append(item)
     # Only a well separated semantic winner with an answer-shaped excerpt can
     # supply a paraphrase that lexical matching did not independently establish.
     if not supported and semantic_winner:

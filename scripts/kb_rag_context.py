@@ -14,7 +14,7 @@ import tempfile
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from itertools import groupby
+from itertools import groupby, zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -1536,6 +1536,9 @@ def _title_similarity(left: str, right: str) -> float:
 
 
 def _similar_result(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    if left.get("ambiguous_identifier") or right.get("ambiguous_identifier"):
+        # Different records may share both the number and the ledger.
+        return left["entry_id"] == right["entry_id"]
     left_entity = left.get("domain", {}).get("entity_id")
     right_entity = right.get("domain", {}).get("entity_id")
     if left_entity or right_entity:
@@ -1860,13 +1863,17 @@ def _ticket_owners(query: str, repo: str, branch: str):
         scoped = [r for r in owners if r.get("repo") == repo and r.get("branch") == branch]
         # A legacy incident can start with a device name. Require independent
         # local use of that identifier before overruling a title-only ticket.
-        shared = len(scoped) > 1 or any(r not in scoped and not _is_noncurrent(r)
-                     and any(code in kb_source_passages.ticket_codes(str(value))
-                             for value in (*r.get("trigger_terms", []), *r.get("aliases", [])))
-                     for r in local)
+        referenced_elsewhere = any(
+            r not in scoped and not _is_noncurrent(r)
+            and any(code in kb_source_passages.ticket_codes(str(value))
+                    for value in (*r.get("trigger_terms", []), *r.get("aliases", [])))
+            for r in local
+        )
+        incident_kinds = {"issue", "experience", "pitfall", "map"}
+        shared = referenced_elsewhere and any(r.get("kind") in incident_kinds for r in scoped)
         if scoped and all(
             (r.get("domain") or {}).get("entity_type") in {"device", "service", "project", "component", "repository"}
-            or (shared and r.get("kind") in {"issue", "experience", "pitfall", "map"} and not r.get("domain")
+            or (shared and not r.get("domain")
                 and code not in {str(a).casefold() for a in r.get("aliases", [])})
             for r in scoped
         ):
@@ -1982,10 +1989,68 @@ def _owner_checks(raw: dict, scoped, history, verify, *, role_query: bool = Fals
     return checks
 
 
+def _ticket_rows(groups, children, query, *, allow_ambiguous, accepts):
+    """Give each number one turn before another number consumes the result budget."""
+    columns = []
+    for code, owners in groups.items():
+        ambiguous = len(owners) > 1
+        if ambiguous and (not allow_ambiguous or code in children):
+            continue
+        eligible = [raw for raw in owners if accepts(raw)]
+        if ambiguous:
+            words = kb_source_passages.TICKET.sub(" ", query.casefold())
+            terms = kb_project_routing._terms(words)
+            def score(raw):
+                title = str(raw.get("title") or "").casefold()
+                # A single exact phrase can distinguish short titles such as
+                # two different services in the same ledger.
+                overlap = max((len(t) for t in terms if t in title and not _is_low_signal_term(t)), default=0)
+                return _topic_strength(raw, words, terms, set(groups)), overlap
+            eligible.sort(key=score, reverse=True)
+        columns.append([(code, raw, ambiguous) for raw in eligible])
+    for row in zip_longest(*columns):
+        yield from (item for item in row if item)
+
+
+def _candidate_sources(raw, verification):
+    """Use the checked snapshots, preferring an existing path over its old revision."""
+    paths, historical = [], []
+    workspace = Path(raw.get("workspace_dir") or ".").resolve()
+    for snap, check in zip(raw.get("evidence_snapshots") or [], verification.get("items", [])):
+        value = check.get("source_path")
+        if (check.get("type") not in {"file", "git_file"} or not isinstance(value, str)
+                or not value or check.get("state") not in {"fresh", "needs_recheck"}):
+            continue
+        try:
+            path = (workspace / value).resolve()
+            if not path.is_relative_to(workspace) or sensitive_findings(str(path)):
+                continue
+            exists = path.is_file()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if exists:
+            paths.append(str(path))
+        elif (check["type"] == "git_file" and kb_evidence.FULL_OID_RE.fullmatch(str(snap.get("commit")))
+              and snap.get("path") == path.relative_to(workspace).as_posix()):
+            historical.append({k: snap[k] for k in ("commit", "path")})
+    if paths:
+        return {"source_paths": list(dict.fromkeys(paths))[:3]}
+    if historical:
+        return {"source_at_commit": historical[0]}
+    # Legacy entries without snapshots still need a clean, scoped original.
+    if not raw.get("evidence_snapshots"):
+        for value in raw.get("source_paths", []):
+            if isinstance(value, str) and (source := kb_source_passages.read_source(raw, value, strict_scope=True)):
+                if not sensitive_findings(source.path):
+                    return {"source_paths": [source.path]}
+    return {}
+
+
 def _source_owner_result(raw: dict, code: str, query: str, *, checks: dict, fallback, history,
                          synonyms: dict, snippet_limit: int, semantic=None, roles: tuple[str, ...] = (),
                          inferred_ticket: str = "", child: bool = False,
-                         siblings: frozenset[str] = frozenset(), topic: str = "") -> dict:
+                         siblings: frozenset[str] = frozenset(), topic: str = "",
+                         candidate_sources: dict | None = None) -> dict:
     domain = raw.get("domain") or {}
     identity = domain.get("entity_id") or raw["id"]
     display_name = next((str(alias) for alias in raw.get("aliases", []) if str(alias).casefold() == code),
@@ -2007,6 +2072,12 @@ def _source_owner_result(raw: dict, code: str, query: str, *, checks: dict, fall
     else:
         item["as_of"] = history.effective_at.isoformat()
         item.pop("locator_evidence")
+    if candidate_sources is not None:
+        # Number, rank and record metadata establish neither a fact nor an approval.
+        item.update(candidate_sources, ambiguous_identifier=code.upper(), summary_state="unknown",
+                    why_matched="Shared identifier in the requested repository and branch",
+                    warning="同一范围内有多条同号记录。排序只帮助找原件，请逐项核对出处和适用时间。")
+        return item
     if roles:
         known_at = history.known_at if history else None
         effective_at = history.effective_at if history else None
@@ -2036,9 +2107,11 @@ def _source_owner_result(raw: dict, code: str, query: str, *, checks: dict, fall
         # A bound claim about another incident on the same device cannot
         # establish this one. Look for the actual phrase in the originals.
         bound = None
+    child_locators = [] if child and not history else None
     passages = (bound.get("evidence_passages", []) if bound is not None else
                 kb_source_passages.find_passages(raw, query, synonyms, code=code, cutoff=cutoff,
-                                                 semantic=semantic, exact_child=child, siblings=siblings, topic=topic))
+                                                 semantic=semantic, exact_child=child, child_locators=child_locators,
+                                                 siblings=siblings, topic=topic))
     if child:
         passages = [p for p in passages if code in kb_source_passages.ticket_codes(
             p.get("heading", "") + " " + p["text"])]
@@ -2057,6 +2130,10 @@ def _source_owner_result(raw: dict, code: str, query: str, *, checks: dict, fall
         }, limit=snippet_limit, historical=bool(history))
         if status_values and not rules and state == "verified" and kb_source_passages.asks_ticket_rule(query):
             item["warning"] = "状态有原文可核验。业务规则缺少可归属的确认依据。"
+    elif child_locators:
+        item.update(child_locators[0], child_identifier=code.upper(), summary_state="unknown",
+                    why_matched="Exact subtask identifier found in a scoped original",
+                    warning="已定位子项编号。所问内容仍需核对原文。")
     elif history:
         item["summary_state"] = "unknown"
         item["warning"] = "已定位编号。无法依据截止时可知的来源确认当时状态。"
@@ -2079,6 +2156,11 @@ def _source_owner_result(raw: dict, code: str, query: str, *, checks: dict, fall
 @kb_git_reads.read_scope()
 @kb_evidence.with_verification_scope
 def build_context(args: argparse.Namespace) -> dict[str, Any]:
+    with contextlib.ExitStack() as resources:
+        return _build_context(args, resources)
+
+
+def _build_context(args: argparse.Namespace, resources_to_close: contextlib.ExitStack) -> dict[str, Any]:
     if args.min_confidence < 0.0 or args.min_confidence > 1.0:
         raise ValueError("--min-confidence must be between 0 and 1")
     if args.max_total_chars < 0:
@@ -2153,6 +2235,8 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
     expand_requested = not link_only and bool(args.expand or config.get("search", {}).get("expand_queries", False))
     precision_config = config.get("search", {}).get("precision", {})
     semantic = LocalSemantic.configured(precision_config.get("local_semantic"))
+    if semantic is not None:
+        resources_to_close.callback(semantic.close)
     max_query_variants = _bounded_int(
         precision_config.get("max_query_variants"),
         DEFAULT_MAX_QUERY_VARIANTS,
@@ -2377,24 +2461,30 @@ def build_context(args: argparse.Namespace) -> dict[str, Any]:
             # speaker or rule the caller meant. Preserve the original guard.
             if evidence_roles and len(groups) > 1:
                 groups = {}
-            for code, owners in groups.items():
+            if not (lookup_repo and lookup_branch):
+                groups = {}
+            rows = _ticket_rows(groups, children, args.query, accepts=matches_filters,
+                                allow_ambiguous=not (history or evidence_roles))
+            for code, raw, ambiguous in rows:
                 if len(ticket_items) >= requested_limit:
                     break
-                if not (lookup_repo and lookup_branch and len(owners) == 1 and matches_filters(owners[0])):
-                    continue
-                raw = owners[0]
                 checks = _owner_checks(raw, project_context, history, verify_once, role_query=bool(evidence_roles))
                 if checks is None:
                     continue
                 if code in children and evidence_roles:
                     continue
+                sources = None
+                if ambiguous:
+                    sources = _candidate_sources(raw, verify_once(raw))
+                    if not sources or raw["id"] in ticket_items:
+                        continue
                 item = _source_owner_result(
                     raw, code, args.query, checks=checks, fallback=fallback, history=history,
                     synonyms=synonyms, snippet_limit=max(80, args.max_snippet_chars),
                     semantic=semantic, roles=evidence_roles, child=code in children,
-                    siblings=frozenset(groups) - {code},
+                    siblings=frozenset(groups) - {code}, candidate_sources=sources,
                 )
-                if code in children and not item.get("evidence_passages"):
+                if code in children and not (item.get("evidence_passages") or item.get("child_identifier")):
                     continue
                 ticket_items[raw["id"]] = item
 
@@ -3028,7 +3118,7 @@ def _brief_result(payload: dict[str, Any]) -> dict[str, Any]:
             "entry_id", "kind", "title", "summary", "repo", "branch", "freshness_state",
             "freshness_scope", "trust_tier", "applicability_state", "warning", "domain", "superseded_in_scope_by",
             "evidence_refs", "as_of", "related_via", "decision_history", "record_rev", "locator_evidence", "source_at_commit", "target_branch", "workspace_dir",
-            "summary_state", "evidence_passages", "role_states",
+            "summary_state", "evidence_passages", "role_states", "ambiguous_identifier", "child_identifier",
         ) if hit.get(key)}
         sources = hit.get("source_paths") or hit.get("key_files") or []
         if sources:

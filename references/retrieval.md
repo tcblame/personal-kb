@@ -54,7 +54,12 @@ Never treat a hit as current truth. Verify it against current files, logs, tests
 
 ## Precision and ranking
 
-A complete ticket code can locate one domain owner in an established repository and branch. Codes may appear inside a question. The owner and project must share the requested bucket, have active declarations for the requested scope and date, and have either fresh evidence or evidence that needs rechecking. If either needs rechecking, `retrieve` returns one `locate_only` result with the code, entity and project IDs, record revision, source pointers and the two evidence states in `locator_evidence`. Its retrieval score measures the exact identity match. The caller opens the source to establish the answer. An as-of locator carries the cutoff. Its contents supply no dated observations. Competing owners, scoped replacements and unresolved sources prevent this fallback. Normal kind, tag, recency and output limits still apply.
+A complete ticket code can locate one domain owner in an established repository and branch. Codes may appear inside a question. The owner and project must share the requested bucket, have active declarations for the requested scope and date, and have either fresh evidence or evidence that needs rechecking. If either needs rechecking, `retrieve` returns one `locate_only` result with the code, entity and project IDs, record revision, source pointers and the two evidence states in `locator_evidence`. Its retrieval score measures the exact identity match. The caller opens the source to establish the answer. An as-of locator carries the cutoff. Its contents supply no dated observations. Scoped replacements and unresolved sources prevent this fallback. Normal kind, tag, recency and output limits still apply.
+
+Within one verification, Git can confirm multiple captured commits against
+one checkout in a single ancestry walk. Unresolved batches fall back to
+individual checks. The working tree, index and each file still need their
+own checks.
 
 For a Git file, `source_at_commit` identifies the recorded commit and path. That revision also locates the original bytes if the current branch has since renamed or removed the file.
 
@@ -172,7 +177,19 @@ When a project document changes, an exact, unique declared owner name of at leas
 
 ## Exact identifiers and historical receipts
 
-An exact identifier can locate one record in the selected repository and branch.
+For a shared number in the selected repository and branch, `ambiguous_identifier`
+marks each eligible candidate. Open the indicated file or Git revision and check
+the topic, scope and date. The order is a search aid. Every such result stays
+`locate_only` with an empty summary, even after a filter or `--limit 1`.
+Questions about attribution, the current rule or a past date require a
+unique owner for this route. Several requested numbers share the result
+budget in rounds. Shared equipment labels still require an incident topic.
+
+An exact child number alone in a row under its parent's heading can yield
+a `child_identifier` locator. A mixed row, an archive section or the parent
+title alone cannot supply that pointer. Verify the specific child in the source.
+
+An exact identifier with one eligible owner can also yield an excerpt.
 When its registered files substantiate the question, `evidence_passages`
 reports original text, inclusive line ranges, and the version read. Verify the
 passage against the task before adopting a decision. An exact identifier with
@@ -193,8 +210,11 @@ Optional local semantic ranking is configured under
 embedding model snapshot with Safetensors weights and `python` to an
 interpreter with PyTorch and Transformers. The default `query_prefix` suits
 BGE Chinese embeddings. `max_passages` defaults to 32 and
-`timeout_seconds` to 30. The process loads local weights and exits after one
-batch. A failed or unconfigured model leaves lexical retrieval available.
+`timeout_seconds` to 30 per batch. When one matching passage already settles
+the selection, the ranker stays idle. Otherwise batches in a single lookup
+can share a local offline process. It exits when the lookup ends. A timeout
+or an invalid response disables further scoring for that lookup and leaves
+lexical retrieval available.
 The passage reports `semantic_similarity` when scored. Similarity does not
 authorize a source or replace evidence relevance.
 

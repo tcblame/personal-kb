@@ -291,3 +291,11 @@ The guarded smoke check passed 8 of 8. Paired instruction exercises with GPT-6.3
 Astra High covered current evidence, device history, two-topic closeout,
 read-only boundaries and revision-safe corrections. Both versions met those
 checks. This verifies routing examples, not production recall or total token use.
+
+## 2026-12-27 同号任务原件定位与单次查询开销
+
+实际复现了同一项目、同一分支重复使用任务编号后，加上编号反而整组漏查的情况。现按去掉编号后的主题排序，在不同编号间轮流给出可核实的出处。同号结果只供定位，保留空摘要和不确定标志。限制为一条或按类型过滤也不提升可信度。询问发言归属、现行规则或历史日期仍要求唯一依据。父标题下明确写出单个子项编号的原文可返回定位，混合行、归档标题及没有子项原文的情形不能借用父项结论。
+
+同一次查询内，祖先关系可按仓库和版本批量核验。任一提交缺失、分叉或核验条件改变就回到逐项检查。工作区、暂存区和各文件仍独立查验。仅在需要排序时启动本地语义进程，查询结束释放。超时、非法分值和失败回到词面依据。没有后台服务、额外记忆库或存储迁移。
+
+隔离回归覆盖同号排序与过滤、跨项目和跨分支、资源名、子项、工作区变化、历史、超时和进程回收。维护仓的 20 个测试程序及严格路由检查通过。本轮 24 个定位及范围样例由 10 项达到判据提升到 24 项。旧固定集仍通过 17/17，旧补充集仍为 15/16，未命中的是一条无编号的自然语言查询。以上是固定数据上的程序验证，不能推出后续会话采用率或总成本。新增标志为可选字段，原有消费者仍按 `applicability_state` 和出处核证。回退时同步恢复本轮脚本、测试和检索说明，保留现有数据布局。

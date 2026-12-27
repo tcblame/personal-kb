@@ -163,6 +163,51 @@ class OptimizationTests(unittest.TestCase):
             self.assertEqual(sum(call.args[1] == "cat-file" for call in calls.call_args_list), 1)
         self.assertIsNone(evidence._FACTS.get())
 
+    def test_batch_reuses_only_proven_ancestors_and_preserves_file_checks(self):
+        commits = [git(self.repo, "rev-parse", "HEAD")]
+        for n in range(3):
+            git(self.repo, "commit", "--allow-empty", "-m", str(n))
+            commits.append(git(self.repo, "rev-parse", "HEAD"))
+        snapshots = [{"type": "git_commit", "commit": c} for c in commits]
+        row = {**self.entry, "evidence_snapshots": [*snapshots, *self.entry["evidence_snapshots"]]}
+        original = evidence._run_git
+        with patch.object(evidence, "_run_git", wraps=original) as calls, evidence.verification_scope():
+            self.assertEqual(evidence.verify_entry_evidence(row)["state"], "fresh")
+            operations = [c.args[1] for c in calls.call_args_list]
+            self.assertEqual(operations.count("rev-list"), 1)
+            self.assertFalse(set(operations) & {"cat-file", "merge-base"})
+            (self.repo / "evidence file.txt").write_text("dirty")
+            self.assertEqual(evidence.verify_entry_evidence(row)["state"], "dirty_worktree")
+        # A missing object and a real object on another branch have different outcomes.
+        git(self.repo, "checkout", "-b", "side")
+        git(self.repo, "commit", "--allow-empty", "-m", "side")
+        side = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "main")
+        for tip, state in ((side, "diverged"), ("1" * len(side), "unresolvable")):
+            with self.subTest(tip=tip), evidence.verification_scope():
+                check = {**row, "evidence_snapshots": [*snapshots, {"type": "git_commit", "commit": tip}]}
+                outcome = evidence.verify_entry_evidence(check)
+                self.assertEqual([i["state"] for i in outcome["items"]], ["fresh"] * 4 + [state])
+
+    def test_failed_ancestor_batch_falls_back_without_caching_failure(self):
+        one = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "commit", "--allow-empty", "-m", "next")
+        two = git(self.repo, "rev-parse", "HEAD")
+        row = {**self.entry, "evidence_snapshots": [{"type": "git_commit", "commit": c} for c in (one, two)]}
+        original = evidence._run_git
+
+        def fail_batch(repo, *args):
+            if args[0] == "rev-list":
+                return 128, "", "temporary failure"
+            return original(repo, *args)
+
+        with patch.object(evidence, "_run_git", side_effect=fail_batch) as calls, evidence.verification_scope():
+            self.assertEqual(evidence.verify_entry_evidence(row)["state"], "fresh")
+            operations = [c.args[1] for c in calls.call_args_list]
+            self.assertEqual(operations.count("rev-list"), 1)
+            self.assertEqual(operations.count("merge-base"), 2)
+            self.assertEqual(operations.count("cat-file"), 2)
+
     def test_same_path_old_and_new_snapshots_remain_distinct(self):
         old = self.entry
         (self.repo / "evidence file.txt").write_text("version two\n")

@@ -8,6 +8,7 @@ import os
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -107,7 +108,51 @@ class RetrievalReliabilityTests(unittest.TestCase):
         self.assertEqual(self.retrieve("WK-742 人工复核等待多久？", branch="review")["items"], [])
         self.assertEqual(self.retrieve("WK-742 人工复核等待多久？", repo="unknown")["items"], [])
         self.legacy("duplicate", "WK-742 duplicated", ["queue.md"], aliases=["WK-742"])
-        self.assertEqual(self.retrieve("WK-742 人工复核等待多久？")["items"], [])
+        candidates = self.retrieve("WK-742 人工复核等待多久？")["items"]
+        self.assertEqual({i["entry_id"] for i in candidates}, {"queue-entry", "duplicate"})
+        for hit in candidates:
+            self.assertEqual(hit["applicability_state"], "locate_only")
+            self.assertFalse(hit.get("summary") or hit.get("evidence_passages"))
+
+    def test_shared_number_ranks_distinct_sources_but_never_answers(self):
+        self.write("loan.md", "# WK-921 物品续借\n\n只有到期前可以续借。\n")
+        self.write("queue.md", "# WK-921 预约排队\n\n排队只能等待一天。\n")
+        self.write("book.md", "# WK-922 图书登记\n\n仅登记一次。\n")
+        head = self.commit()
+        self.legacy("loan", "WK-921 物品续借", ["loan.md"], aliases=["WK-921"], kind="requirement")
+        self.legacy("queue", "WK-921 预约排队", ["queue.md"], aliases=["WK-921"])
+        self.legacy("book", "WK-922 图书登记", ["book.md"], aliases=["WK-922"])
+        self.legacy("elsewhere", "WK-921 预约排队", ["queue.md"], aliases=["WK-921"], branch="outside")
+        for output in ("--brief", "--compact", "--json"):
+            hits = self.retrieve("WK-921 预约排队", output=output)["items"]
+            self.assertEqual([i["entry_id"] for i in hits], ["queue", "loan"])
+            for hit in hits:
+                self.assertEqual(hit["ambiguous_identifier"], "WK-921")
+                self.assertEqual(hit["applicability_state"], "locate_only")
+                self.assertEqual(hit["summary_state"], "unknown")
+                self.assertTrue(hit["source_paths"][0].endswith(hit["entry_id"] + ".md"))
+                self.assertFalse(hit.get("summary") or hit.get("evidence_passages"))
+                for stale in ("只能等待一天", "到期前", "Private future body sentinel"):
+                    self.assertNotIn(stale, str(hit))
+        self.assertEqual(self.retrieve("WK-921 预约排队", "--limit", "1")["items"][0]["entry_id"], "queue")
+        self.assertEqual(self.retrieve("WK-921 物品续借", "--limit", "1")["items"][0]["entry_id"], "loan")
+        mixed = self.retrieve("WK-921 WK-922 预约排队 图书登记", "--limit", "2")["items"]
+        self.assertEqual({i["entry_id"] for i in mixed}, {"queue", "book"})
+        filtered, = self.retrieve("WK-921 物品续借", "--kind", "requirement")["items"]
+        self.assertEqual(filtered["entry_id"], "loan")
+        self.assertEqual(filtered["applicability_state"], "locate_only")
+        for question in ("WK-921 最初谁说的", "WK-921 现行规则", "WK-921-8 预约排队"):
+            self.assertEqual(self.retrieve(question)["items"], [])
+        self.assertEqual(self.retrieve("WK-921", "--as-of", "2025-04-02")["items"], [])
+        self.assertEqual(self.retrieve("WK-921", branch="unrelated")["items"], [])
+        self.write("queue.md", "uncommitted edit")
+        item, = self.retrieve("WK-921 预约排队")["items"]
+        self.assertEqual((item["entry_id"], item["applicability_state"]), ("loan", "locate_only"))
+        self.git("mv", "loan.md", "moved.md")
+        self.git("commit", "-m", "Move only the registered source")
+        old, = self.retrieve("WK-921 物品续借")["items"]
+        self.assertEqual(old["source_at_commit"], {"path": "loan.md", "commit": head})
+        self.assertFalse(old.get("source_paths"))
 
     def test_ticket_evidence_stays_under_its_own_heading_across_prefixes(self):
         self.write("register.md", "# OPS-17\n\nReceived.\n\n# PAY-28\n\nCallback timeout is 90 seconds.\n")
@@ -129,6 +174,16 @@ class RetrievalReliabilityTests(unittest.TestCase):
         item, = self.retrieve("INC-42")["items"]
         self.assertEqual((item["entry_id"], item["applicability_state"]), ("payment", "locate_only"))
         self.assertIn("12 seconds", self.retrieve("INC-42 payment callback timeout")["items"][0]["summary"])
+
+    def test_device_with_both_incidents_and_requirements_is_not_a_shared_ticket(self):
+        self.write("overflow.md", "# X77 缓存溢出\n\n检查缓存水位。\n")
+        self.write("power.md", "# X77 电源恢复\n\n在断电后重新启动。\n")
+        self.write("tunnel.md", "# 远程接入\n\n检查反向隧道。\n")
+        self.commit()
+        self.legacy("overflow", "X77 缓存溢出", ["overflow.md"], kind="issue")
+        self.legacy("power", "X77 电源恢复", ["power.md"], kind="requirement")
+        self.legacy("tunnel", "远程接入", ["tunnel.md"], trigger_terms=["X77", "反向隧道"])
+        self.assertEqual(self.retrieve("X77 午餐订单")["items"], [])
 
     def test_shared_device_number_does_not_bind_all_queries_to_one_incident(self):
         self.write("cache.md", "# X77\n\n事件缓存溢出后需要核对缓存水位。\n")
@@ -155,6 +210,33 @@ class RetrievalReliabilityTests(unittest.TestCase):
             self.assertIn("分组", hit["summary"])
             self.assertNotIn("下载", hit["summary"])
         self.assertFalse(self.retrieve("TK20-09 班级进度")["items"])
+
+    def test_exact_child_in_parent_table_only_points_to_its_own_source(self):
+        self.write("table.md", "# TK20 学校\n\n| TK20-02 | 单独登记 |\n| TK20-03 TK20-04 | 交叉引用 |\n"
+                               "\n## 历史记录\n\n| TK20-05 | 曾经登记 |\n")
+        self.write("other.md", "# TK20 学校\n\n| TK20-06 | 另一条记录 |\n")
+        head = self.commit()
+        self.legacy("parent", "TK20 教学", ["other.md", "table.md"], aliases=["TK20"])
+        for output in ("--compact", "--brief", "--json"):
+            hit, = self.retrieve("TK20-02 退款流程", output=output)["items"]
+            self.assertEqual(hit["applicability_state"], "locate_only")
+            self.assertEqual(hit["child_identifier"], "TK20-02")
+            self.assertEqual(hit["source_at_commit"], {"path": "table.md", "commit": head})
+            self.assertFalse(hit.get("summary") or hit.get("evidence_passages") or hit.get("source_paths"))
+        for question in ("TK20-03", "TK20-05", "TK20-02 现行规则", "TK20-99"):
+            self.assertFalse(self.retrieve(question)["items"])
+        self.assertFalse(self.retrieve("TK20-02", "--as-of", "2025-04-02")["items"])
+        self.write("table.md", "# TK20\n\n| TK20-02 | 未提交 |\n")
+        self.assertFalse(self.retrieve("TK20-02 退款流程")["items"])
+
+    def test_title_only_shared_tickets_survive_a_citation_in_another_record(self):
+        self.write("a.md", "# TK21\n\n模型审核。\n")
+        self.write("b.md", "# TK21\n\n设计审核。\n")
+        self.commit()
+        self.legacy("a", "TK21 模型", ["a.md"], kind="requirement")
+        self.legacy("b", "TK21 设计", ["b.md"], kind="requirement")
+        self.legacy("c", "关联项", ["b.md"], trigger_terms=["TK21 设计"])
+        self.assertEqual({i["entry_id"] for i in self.retrieve("TK21")["items"]}, {"a", "b"})
 
     def test_access_check_uses_original_task_even_after_an_empty_focused_lookup(self):
         task = "通过反向 SSH 调试昨天的录音，收不到声音"
@@ -459,6 +541,41 @@ class RetrievalReliabilityTests(unittest.TestCase):
         rebound, = self.retrieve("archive windows restart")["items"]
         self.assertIn("survive restart in the storage journal", rebound["summary"])
         self.assertNotIn("restart clears", str(rebound))
+
+    def test_local_semantic_worker_is_reused_until_close_and_fails_closed(self):
+        worker = self.repo / "dummy.py"
+        worker.write_text("import sys, json, os, time\n"
+                          "assert os.environ['HF_HUB_OFFLINE']=='1'\n"
+                          "for line in sys.stdin:\n"
+                          "    x=json.loads(line)\n"
+                          "    if x['query']=='hang': time.sleep(10)\n"
+                          "    print(json.dumps([x['query']==p and 0.8 or 0.1 for p in x['passages']])"
+                          " if x['query']!='invalid' else '[true]',flush=True)\n")
+        with patch("kb_local_semantic.__file__", str(worker)):
+            for case in ("invalid", "hang"):
+                model = LocalSemantic(Path(sys.executable), self.repo, 4, 1, "")
+                self.addCleanup(model.close)
+                self.assertFalse(model.scores("a", ["a"] * 5))
+                self.assertIsNone(model._process)
+                self.assertEqual(model.scores("a", ["a", "b"]), [0.8, 0.1])
+                proc = model._process
+                self.assertEqual(model.scores("b", ["a", "b"]), [0.1, 0.8])
+                self.assertIs(model._process, proc)
+                self.assertEqual(model.scores(case, ["a"]), [])
+                self.assertIsNotNone(proc.poll())
+                self.assertFalse(model.scores("a", ["a"]))
+                self.assertIsNone(model._process)
+                model.close()
+
+    def test_one_supported_passage_skips_the_local_model(self):
+        self.write("items.md", "# WK-300 物品\n\n物品保管三日。\n")
+        self.commit()
+        row = self.legacy("goods", "WK-300 物品", ["items.md"], aliases=["WK-300"])
+        import kb_source_passages
+        model = LocalSemantic(Path(sys.executable), self.repo, 4, 1, "")
+        with patch.object(LocalSemantic, "scores", side_effect=AssertionError("unneeded model")):
+            answer, = kb_source_passages.find_passages(row, "WK-300 物品保管", {}, code="wk-300", semantic=model)
+            self.assertIn("保管三日", answer["text"])
 
     def test_local_semantic_ranks_only_supported_passages_and_does_not_supply_wrong_topic(self):
         self.write("shipping.md", "# WK-637 Shipping\n\n## Manifest reconciliation\n\n"

@@ -122,6 +122,45 @@ def _commit_exists(repo: Path, commit: str) -> tuple[int, str, str]:
     return run(repo, "cat-file", "-e", f"{commit}^{{commit}}")
 
 
+def _prefetch_ancestors(workspace: Path, snapshots: list) -> None:
+    """An empty A B ... ^HEAD walk proves all tips exist and are reachable.
+
+    Only prime successful, immutable object checks in this request. A failed
+    walk needs the original per-object checks to distinguish missing objects
+    from a different lineage. Never precompute the state of files or the index.
+    """
+    facts = _FACTS.get()
+    if facts is None:
+        return
+    commits = {s["commit"] for s in snapshots if isinstance(s, dict)
+               and s.get("type") in ("git_commit", "git_file")
+               and isinstance(s.get("commit"), str) and FULL_OID_RE.fullmatch(s["commit"])}
+    if len(commits) < 2:
+        return
+    repo = _git_root(workspace)
+    namespace = _fact_namespace(repo) if repo else None
+    if namespace is None:
+        return
+    _, head = _current_checkout(repo)
+    if not head or not FULL_OID_RE.fullmatch(head):
+        return
+    missing = sorted(c for c in commits if len(c) == len(head)
+                     and (namespace, ("merge-base", "--is-ancestor", c, head)) not in facts)
+    # Keep argv bounded even for an imported record with many references.
+    for start in range(0, len(missing), 128):
+        batch = missing[start:start + 128]
+        if len(batch) < 2:
+            break
+        tips = [f"{commit}^{{commit}}" for commit in batch]
+        code, output, _ = _run_git(repo, "rev-list", "--max-count=1", *tips, f"^{head}", "--")
+        if code or output or _fact_namespace(repo) != namespace:
+            continue
+        for commit, tip in zip(batch, tips):
+            facts[namespace, ("cat-file", "-e", tip)] = (0, "", "")
+            facts[namespace, ("merge-base", "--is-ancestor", commit, head)] = (0, "", "")
+        count("evidence.batched_ancestors", len(batch))
+
+
 def validate_evidence_refs(value: Any) -> list[str]:
     if value is None:
         return []
@@ -682,6 +721,7 @@ def verify_entry_evidence(
 
     workspace_value = workspace_dir or entry.get("workspace_dir") or os.getcwd()
     workspace = Path(str(workspace_value)).expanduser().resolve(strict=False)
+    _prefetch_ancestors(workspace, snapshots)
     items: list[dict[str, Any]] = []
     for snapshot in snapshots:
         count("evidence.snapshots_checked")

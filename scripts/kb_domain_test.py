@@ -308,7 +308,7 @@ class DomainTests(unittest.TestCase):
                 self.assertFalse(any(i.get("applicability_state") == "locate_only"
                                      for i in self.query("T022", *flags)["items"]))
 
-    def test_ticket_locator_requires_a_unique_active_owner_and_resolvable_sources(self):
+    def test_ticket_locators_require_active_owners_and_resolvable_sources(self):
         ticket = self.row("ticket", "requirement", "requirement", aliases=["T022"])
         ticket["domain"]["scope"] = {"environment": "lab"}
         ticket["domain"]["valid_from"] = "2026-09-01"
@@ -324,7 +324,11 @@ class DomainTests(unittest.TestCase):
         self.assertEqual(lookup(), [])
         authority.write_text("changed ticket evidence")
         self.save(self.row("another", "requirement", "requirement", aliases=["T022"]))
-        self.assertEqual(lookup(), [])
+        hints = lookup()
+        self.assertEqual({h["entry_id"] for h in hints}, {"entry-ticket", "entry-another"})
+        self.assertTrue(all(h["applicability_state"] == "locate_only" and
+                            h.get("ambiguous_identifier") == "T022" for h in hints))
+        self.assertNotIn("entry-ticket", [h["entry_id"] for h in self.query("T022")["items"]])
 
     def test_changed_exact_alias_requires_an_active_unique_owner(self):
         name = "独立预约和设备映射"
